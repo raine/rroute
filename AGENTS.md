@@ -121,8 +121,21 @@ A final slash is optional.
 `rroute exec --pull target/check-logs/ -- COMMAND` uses the same pull
 behavior.
 
-For a reachability gate, use `rroute machine status`. After selecting the
-worker, run `RROUTE=1 rroute run --no-wake check` to require remote
+For a reachability gate, use `rroute machine status`. It makes one read-only
+SSH query with a 12-second deadline and never wakes the worker or records
+contact.
+
+- Exit `0` means the worker answered with a compatible protocol and passed
+  its root, state path, and slot configuration checks. Standard output
+  reports that the host is reachable.
+- Exit `1` means SSH reported a confirmed connection failure, such as a
+  refused connection, a connect timeout, or no route to the host.
+- Exit `125` means the probe failed or could not establish reachability.
+  This includes authentication, host-key, configuration, worker and
+  protocol errors, and a query deadline with no conclusive SSH result.
+
+Both failure outcomes report diagnostics on standard error. After selecting
+the worker, run `RROUTE=1 rroute run --no-wake check` to require remote
 execution without attempting to wake the machine.
 
 # Machine setup
@@ -170,7 +183,11 @@ up to `RROUTE_WAKE_HOURS` hours later (default 12). It waits up to
 `RROUTE_WAKE_WAIT` seconds for the worker after delivery (default 30).
 All clients on the account use the same `RROUTE_CLIENT_STATE` (default
 `~/.cache/rroute-client`) and SSH destination to coordinate waking.
-`rroute machine status` checks reachability without recording contact.
+A failed delivery through both paths leaves the last contact eligible for a
+retry. Configure the relay command to exit successfully after sending and to
+return a nonzero exit only if it could not send. If the relay connection drops
+after it may have sent a wake-up, that attempt counts against the contact.
+During the resume window, rroute retries transient connection errors.
 `rroute exec --no-wake -- COMMAND` attempts execution without waking the host.
 
 # Validation

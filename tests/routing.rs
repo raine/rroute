@@ -390,6 +390,128 @@ fn named_route_replay_for_lost_completion_requires_automatic_opt_in() {
 }
 
 #[test]
+fn rejected_handshake_closes_ssh_input() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .router()
+        .env("FAKE_SSH", "incompatible-await-eof")
+        .env("RROUTE", "1")
+        .args(["exec", "--no-wake", "--", "true"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("incompatible worker handshake"));
+    assert!(fixture.0.join("ssh-eof").exists());
+}
+
+#[test]
+fn routed_wake_only_reprobes_a_confirmed_connection_failure() {
+    for (mode, calls, error) in [
+        ("proxy-offline", 2, "is unreachable"),
+        ("mixed-error", 1, "Permission denied"),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .router()
+            .env("FAKE_SSH", mode)
+            .env("RROUTE", "1")
+            .args(["exec", "--", "true"])
+            .output()
+            .unwrap();
+        assert_status(&output, 125);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+        assert_eq!(fixture.ssh_calls(), calls);
+        assert!(!fixture.0.join("relay.log").exists());
+    }
+}
+
+#[test]
+fn machine_status_distinguishes_unreachable_from_probe_errors() {
+    let fixture = Fixture::new();
+    for (index, (mode, worker, code, message)) in [
+        ("", "rroute", 0, ""),
+        ("offline", "rroute", 1, "Operation timed out"),
+        ("multi-offline", "rroute", 1, "No route to host"),
+        ("proxy-offline", "rroute", 1, "No route to host"),
+        ("unauthorized", "rroute", 125, "Permission denied"),
+        ("mixed-error", "rroute", 125, "Permission denied"),
+        ("host-key", "rroute", 125, "Host key verification failed"),
+        ("unknown-255", "rroute", 125, "exit status: 255"),
+        (
+            "incompatible",
+            "rroute",
+            125,
+            "unexpected worker status response",
+        ),
+        ("", "missing-worker", 125, "No such file or directory"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = fixture
+            .router()
+            .env("FAKE_SSH", mode)
+            .env("RROUTE_WORKER", worker)
+            .env("RROUTE_WAKE_RELAY", "relay")
+            .args(["machine", "status"])
+            .output()
+            .unwrap();
+        assert_status(&output, code);
+        assert_eq!(fixture.ssh_calls(), index + 1);
+        if code == 0 {
+            assert_eq!(output.stdout, b"\"fixture\" is reachable\n");
+            assert!(output.stderr.is_empty());
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        }
+        for path in ["state", "client", "relay.log"] {
+            assert!(!fixture.0.join(path).exists(), "{path} was created");
+        }
+    }
+    let output = fixture
+        .router()
+        .env_remove("RROUTE_ROOT")
+        .args(["machine", "status"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("worker requires RROUTE_ROOT"));
+    assert!(!fixture.0.join("state").exists());
+    let state = fixture.0.join("dangling-state");
+    symlink(fixture.0.join("remote/state"), &state).unwrap();
+    let output = fixture
+        .router()
+        .env("RROUTE_STATE", &state)
+        .args(["machine", "status"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(output.stdout.is_empty());
+    assert!(!fixture.0.join("remote/state").exists());
+}
+
+#[test]
+fn machine_status_has_a_deadline_for_an_inconclusive_probe() {
+    let fixture = Fixture::new();
+    let start = Instant::now();
+    let output = fixture
+        .router()
+        .env("FAKE_SSH", "stalled")
+        .args(["machine", "status"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SSH probe timed out"));
+    assert_eq!(fixture.ssh_calls(), 1);
+    assert!(start.elapsed() < Duration::from_secs(16));
+    assert!(!fixture.0.join("state").exists());
+    assert!(!fixture.0.join("client").exists());
+}
+
+#[test]
 fn status_and_no_wake_leave_wake_cache_alone() {
     let fixture = Fixture::new();
     fs::write(
@@ -407,6 +529,14 @@ fn status_and_no_wake_leave_wake_cache_alone() {
     );
     assert!(!fixture.0.join("state").exists());
     assert!(!fixture.0.join("client").exists());
+    let worker_state = fixture.0.join("state");
+    fs::create_dir(&worker_state).unwrap();
+    let contact = worker_state.join("contact");
+    let previous_contact = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1234);
+    fs::File::create(&contact)
+        .unwrap()
+        .set_modified(previous_contact)
+        .unwrap();
     let target = "aa:bb:cc:dd:ee:ff 127.0.0.1 1";
     assert_status(
         &fixture
@@ -426,7 +556,7 @@ fn status_and_no_wake_leave_wake_cache_alone() {
     let original = fs::read(&record).unwrap();
     for (args, mode, code) in [
         (&["machine", "status"][..], "", 0),
-        (&["machine", "status"][..], "asleep", 125),
+        (&["machine", "status"][..], "asleep", 1),
         (&["exec", "--no-wake", "--", "true"][..], "asleep", 125),
         (&["run", "--no-wake", "check"][..], "", 0),
         (&["run", "--no-wake", "check"][..], "asleep", 125),
@@ -443,6 +573,13 @@ fn status_and_no_wake_leave_wake_cache_alone() {
             code,
         );
         assert_eq!(fs::read(&record).unwrap(), original);
+        if args == ["machine", "status"] {
+            assert_eq!(
+                fs::metadata(&contact).unwrap().modified().unwrap(),
+                previous_contact
+            );
+            assert_eq!(fs::read_dir(&worker_state).unwrap().count(), 1);
+        }
     }
     assert!(!fixture.0.join("relay.log").exists());
     assert_status(
@@ -521,6 +658,35 @@ fn direct_wake_is_attempted_once_and_auth_errors_preserve_the_attempt() {
     let next = wake("offline");
     assert_status(&next, 125);
     assert!(String::from_utf8_lossy(&next.stderr).contains("is unreachable"));
+}
+
+#[test]
+fn wake_retries_a_resume_reset_and_surfaces_hard_errors() {
+    for (mode, code, calls, error) in [
+        ("resume-reset", 0, 4, ""),
+        ("resume-auth", 125, 3, "Permission denied"),
+        ("resume-worker-error", 125, 3, "invalid worker wake target"),
+    ] {
+        let fixture = Fixture::new();
+        let wake = || {
+            fixture
+                .router()
+                .env("WAKE_TARGET", "aa:bb:cc:dd:ee:ff 127.0.0.1 1")
+                .env("FAKE_SSH", mode)
+                .env("RROUTE_WAKE_WAIT", "4")
+                .args(["machine", "wake"])
+                .output()
+                .unwrap()
+        };
+        assert_status(&wake(), 0);
+        let output = wake();
+        assert_status(&output, code);
+        assert_eq!(fixture.ssh_calls(), calls);
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("sent wake-up"));
+        assert!(stderr.contains(error));
+    }
 }
 
 #[test]

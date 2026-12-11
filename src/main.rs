@@ -40,6 +40,8 @@ fn main() -> ExitCode {
             --pull PATH copies a checkout-relative directory after remote completion.\n\
             --pull-check-logs copies target/check-logs/ after remote completion.\n\
             --no-wake attempts remote work without running the wake policy.\n\
+            machine status is read-only. It exits 0 for a ready worker,\n\
+            1 for confirmed SSH connection failure, or 125 for a probe error.\n\
             --replay-local allows automatic local replay if remote completion is lost.\n\n\
             Remote commands receive EOF on stdin. A remote signal exits with\n\
             128 plus its signal number. Commands see RROUTE_SIDE=local\n\
@@ -61,7 +63,7 @@ fn main() -> ExitCode {
     } else if let [subcommand, rest @ ..] = args.as_slice()
         && (subcommand == "machine" || subcommand == "_machine")
     {
-        machine::dispatch(subcommand, rest).map(|()| 0)
+        machine::dispatch(subcommand, rest)
     } else {
         match args.as_slice() {
             [subcommand, rest @ ..] if subcommand == "exec" => exec(rest),

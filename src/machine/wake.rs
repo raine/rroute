@@ -1,4 +1,5 @@
-use super::{QUERY_TIMEOUT, READY, atomic_write, home, lock_file, make_state, query, query_error};
+use super::{QUERY_TIMEOUT, atomic_write, home, lock_file, make_state, query, query_error};
+use crate::remote::{QueryError, SshFailure};
 use crate::{protocol, remote, setting, ssh_host};
 use std::ffi::OsStr;
 use std::fs;
@@ -94,25 +95,27 @@ pub fn worker_info(state: &Path) -> Option<String> {
     Some(target.trim().to_owned())
 }
 
-fn probe(host: &OsStr, timeout: Duration) -> io::Result<Option<Option<String>>> {
+fn probe(host: &OsStr, timeout: Duration, resuming: bool) -> io::Result<Option<Option<String>>> {
     let output = query(host, &[OsStr::new("probe")], timeout)?;
     if !output.status.success() {
-        if remote::ssh_unreachable(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
-        ) {
+        let failure = SshFailure::from_query(&output);
+        if failure == SshFailure::Unreachable || (resuming && failure == SshFailure::Interrupted) {
             return Ok(None);
         }
         return Err(query_error(host, &output));
     }
     let bytes = output
         .stdout
-        .strip_prefix(READY)
+        .strip_prefix(protocol::HELLO)
         .ok_or_else(|| protocol::invalid("unexpected worker probe response"))?;
+    if bytes.is_empty() {
+        return Ok(Some(None));
+    }
     let target = std::str::from_utf8(bytes)
         .ok()
-        .filter(|value| Target::parse(value).is_some());
-    Ok(Some(target.map(|value| value.trim().to_owned())))
+        .filter(|value| Target::parse(value).is_some())
+        .ok_or_else(|| protocol::invalid("invalid worker wake target"))?;
+    Ok(Some(Some(target.trim().to_owned())))
 }
 
 fn number(name: &str, default: u64, max: u64) -> io::Result<u64> {
@@ -188,7 +191,7 @@ pub fn reach(host: &OsStr) -> io::Result<()> {
     let path = path(host)?;
     let guard = lock_file(&path.with_extension("lock"))?;
     guard.lock()?;
-    if let Some(target) = probe(host, QUERY_TIMEOUT)? {
+    if let Some(target) = probe(host, QUERY_TIMEOUT, false)? {
         return remember(&path, target);
     }
     let offline = || io::Error::other(format!("{host:?} is unreachable"));
@@ -212,17 +215,26 @@ pub fn reach(host: &OsStr) -> io::Result<()> {
         .map(|value| ssh_host(&value).ok_or_else(|| protocol::invalid("invalid RROUTE_WAKE_RELAY")))
         .transpose()?;
     let wait = number("RROUTE_WAKE_WAIT", 30, 600)?;
-    // Consume this contact before delivering a packet so a crashed client cannot repeat it.
-    remember(&path, None)?;
-    let direct = target.send().is_ok();
-    let relayed = relay.is_some_and(|relay| {
-        remote::query(&relay, OsStr::new(&target.mac()), QUERY_TIMEOUT)
-            .is_ok_and(|output| output.status.success())
-    });
-    if !direct && !relayed {
-        return Err(io::Error::other(format!(
-            "could not send a wake-up to {host:?}"
-        )));
+    let delivery = deliver(&path, &record, || {
+        let direct = target.send();
+        let relayed = relay.map(|relay| send_relay(&relay, OsStr::new(&target.mac())));
+        match direct {
+            Ok(()) => Delivery::Sent,
+            Err(error) => relayed.unwrap_or(Delivery::Failed(error)),
+        }
+    })?;
+    match delivery {
+        Delivery::Sent => {}
+        Delivery::Failed(error) => {
+            return Err(io::Error::other(format!(
+                "could not send a wake-up to {host:?}: {error}"
+            )));
+        }
+        Delivery::Unknown(error) => {
+            return Err(io::Error::other(format!(
+                "wake relay outcome unknown for {host:?}: {error}"
+            )));
+        }
     }
     eprintln!("rroute: sent wake-up to {host:?}; waiting up to {wait}s");
     let deadline = Instant::now() + Duration::from_secs(wait);
@@ -233,7 +245,7 @@ pub fn reach(host: &OsStr) -> io::Result<()> {
                 "{host:?} did not wake within {wait}s"
             )));
         }
-        match probe(host, QUERY_TIMEOUT.min(remaining)) {
+        match probe(host, QUERY_TIMEOUT.min(remaining), true) {
             Ok(Some(target)) => return remember(&path, target),
             Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
@@ -245,9 +257,75 @@ pub fn reach(host: &OsStr) -> io::Result<()> {
     }
 }
 
+#[derive(Debug)]
+enum Delivery {
+    Sent,
+    Failed(io::Error),
+    Unknown(io::Error),
+}
+
+fn send_relay(relay: &OsStr, mac: &OsStr) -> Delivery {
+    match remote::query(relay, mac, QUERY_TIMEOUT) {
+        Ok(output) if output.status.success() => Delivery::Sent,
+        Ok(output)
+            if matches!(
+                SshFailure::from_query(&output),
+                SshFailure::Unreachable | SshFailure::BeforeDispatch
+            ) || matches!(output.status.code(), Some(1..=254)) =>
+        {
+            Delivery::Failed(query_error(relay, &output))
+        }
+        Ok(output) => Delivery::Unknown(query_error(relay, &output)),
+        Err(QueryError::Start(error)) => Delivery::Failed(error),
+        Err(QueryError::Running(error)) => Delivery::Unknown(error),
+    }
+}
+
+fn deliver(path: &Path, record: &str, send: impl FnOnce() -> Delivery) -> io::Result<Delivery> {
+    // Reserve the attempt before sending so a crashed client cannot repeat it.
+    remember(path, None)?;
+    let outcome = send();
+    if matches!(outcome, Delivery::Failed(_)) {
+        atomic_write(path, record.as_bytes())?;
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_delivery_restores_the_original_contact_and_success_consumes_it() {
+        let output = Command::new("mktemp").arg("-d").output().unwrap();
+        assert!(output.status.success());
+        let dir = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+        let path = dir.join("wake");
+        let record = "1234\naa:bb:cc:dd:ee:ff 192.0.2.255 15\n";
+        fs::write(&path, record).unwrap();
+        let attempt = |outcome| {
+            deliver(&path, record, || {
+                assert!(!path.exists());
+                outcome
+            })
+            .unwrap()
+        };
+        assert!(matches!(
+            attempt(Delivery::Failed(io::Error::other("no route"))),
+            Delivery::Failed(_)
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        assert!(matches!(attempt(Delivery::Sent), Delivery::Sent));
+        assert!(!path.exists());
+
+        fs::write(&path, record).unwrap();
+        assert!(matches!(
+            attempt(Delivery::Unknown(io::Error::other("relay lost"))),
+            Delivery::Unknown(_)
+        ));
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wake_age_and_packet() {

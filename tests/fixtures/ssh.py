@@ -45,15 +45,56 @@ if mode in {"offline", "asleep"} and not (root / "awake").exists():
 if mode == "unauthorized":
     print("fixture: Permission denied (publickey).", file=sys.stderr)
     sys.exit(255)
+if mode == "host-key":
+    print("Host key verification failed.", file=sys.stderr)
+    sys.exit(255)
+if mode == "proxy-offline":
+    print("channel 0: open failed: connect failed: No route to host", file=sys.stderr)
+    print("stdio forwarding failed", file=sys.stderr)
+    print("kex_exchange_identification: Connection closed by remote host", file=sys.stderr)
+    print("Connection closed by UNKNOWN port 65535", file=sys.stderr)
+    sys.exit(255)
+if mode == "mixed-error":
+    print("ssh: connect to host fixture port 22: Operation timed out", file=sys.stderr)
+    print("fixture: Permission denied (publickey).", file=sys.stderr)
+    sys.exit(255)
+if mode == "multi-offline":
+    print("ssh: connect to host fixture port 22: No route to host", file=sys.stderr)
+    print("ssh: connect to host fixture port 22: Operation timed out", file=sys.stderr)
+    sys.exit(255)
+if mode == "stalled":
+    time.sleep(60)
+if mode == "unknown-255":
+    sys.exit(255)
+if mode in {"resume-reset", "resume-auth", "resume-worker-error"} and command[1:] == ["_machine", "probe"]:
+    count = (root / "ssh.log").read_text().count("\n")
+    if count == 2:
+        print("ssh: connect to host fixture port 22: Operation timed out", file=sys.stderr)
+        sys.exit(255)
+    if count == 3:
+        if mode == "resume-reset":
+            print("Connection reset by 192.0.2.1 port 22", file=sys.stderr)
+        elif mode == "resume-worker-error":
+            outgoing.write(b"RROUTE\x00\x04invalid response")
+            sys.exit(0)
+        else:
+            print("fixture: Permission denied (publickey).", file=sys.stderr)
+        sys.exit(255)
 if mode == "incompatible":
     outgoing.write(b"RROUTE\x00\x01")
+    sys.exit(0)
+if mode == "incompatible-await-eof":
+    outgoing.write(b"RROUTE\x00\x01")
+    outgoing.flush()
+    incoming.read()
+    (root / "ssh-eof").touch()
     sys.exit(0)
 if mode == "nonblocking":
     os.set_blocking(2, False)
 
 if command[1] == "_machine":
     if command[2] == "probe" and (target := os.environ.get("WAKE_TARGET")):
-        print("rroute-machine-v1\n" + target)
+        outgoing.write(b"RROUTE\x00\x04" + os.fsencode(target) + b"\n")
         sys.exit(0)
     os.execvp(command[0], command)
 

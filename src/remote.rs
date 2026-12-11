@@ -17,6 +17,7 @@ pub enum Completion {
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const QUERY_OUTPUT_LIMIT: u64 = 4096;
 pub const RSYNC_SSH: &str = "ssh -T -e none -o BatchMode=yes -o ConnectTimeout=5 -o ClearAllForwardings=yes -o StdinNull=no -o SessionType=default -o ForkAfterAuthentication=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
 
 type Input = Arc<Mutex<Option<ChildStdin>>>;
@@ -31,13 +32,35 @@ pub fn ssh_command(host: &OsStr) -> Command {
     command
 }
 
-pub fn query(host: &OsStr, command: &OsStr, timeout: Duration) -> io::Result<std::process::Output> {
-    let mut child = ssh_command(host)
+pub enum QueryError {
+    Start(io::Error),
+    Running(io::Error),
+}
+
+impl From<QueryError> for io::Error {
+    fn from(error: QueryError) -> Self {
+        match error {
+            QueryError::Start(error) | QueryError::Running(error) => error,
+        }
+    }
+}
+
+pub fn query(
+    host: &OsStr,
+    command: &OsStr,
+    timeout: Duration,
+) -> Result<std::process::Output, QueryError> {
+    let child = ssh_command(host)
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(QueryError::Start)?;
+    query_output(child, timeout).map_err(QueryError::Running)
+}
+
+fn query_output(mut child: Child, timeout: Duration) -> io::Result<std::process::Output> {
     fn collect(pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
@@ -45,7 +68,7 @@ pub fn query(host: &OsStr, command: &OsStr, timeout: Duration) -> io::Result<std
             let mut bytes = Vec::new();
             let result = pipe
                 .by_ref()
-                .take(4096)
+                .take(QUERY_OUTPUT_LIMIT)
                 .read_to_end(&mut bytes)
                 .and_then(|_| io::copy(&mut pipe, &mut io::sink()))
                 .map(|_| bytes);
@@ -59,7 +82,12 @@ pub fn query(host: &OsStr, command: &OsStr, timeout: Duration) -> io::Result<std
     loop {
         if let Some(status) = child.try_wait()? {
             let read = |pipe: mpsc::Receiver<io::Result<Vec<u8>>>| {
-                pipe.recv_timeout(CLOSE_TIMEOUT).map_err(io::Error::other)?
+                let wait = deadline.saturating_duration_since(Instant::now());
+                pipe.recv_timeout(wait.min(CLOSE_TIMEOUT))
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => probe_timeout(),
+                        mpsc::RecvTimeoutError::Disconnected => io::Error::other(error),
+                    })?
             };
             return Ok(std::process::Output {
                 status,
@@ -67,32 +95,125 @@ pub fn query(host: &OsStr, command: &OsStr, timeout: Duration) -> io::Result<std
                 stderr: read(stderr)?,
             });
         }
-        if Instant::now() >= deadline {
+        let Ok(wait) = remaining(deadline) else {
             let _ = child.kill();
             child.wait()?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SSH probe timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+            return Err(probe_timeout());
+        };
+        thread::sleep(wait.min(Duration::from_millis(20)));
     }
 }
 
-pub fn ssh_unreachable(code: Option<i32>, diagnostics: &str) -> bool {
-    let reasons = [
-        "Connection timed out",
-        "Operation timed out",
-        "Connection refused",
-        "No route to host",
-        "Network is unreachable",
-        "Host is down",
-    ];
-    code == Some(255)
-        && diagnostics.lines().any(|line| {
-            line.starts_with("ssh: connect to ")
-                && reasons.iter().any(|reason| line.ends_with(reason))
-        })
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(probe_timeout)
+}
+
+fn probe_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "SSH probe timed out")
+}
+
+const CONNECT_FAILURES: &[&str] = &[
+    "Connection timed out",
+    "Operation timed out",
+    "Connection refused",
+    "No route to host",
+    "Network is unreachable",
+    "Host is down",
+];
+
+#[derive(PartialEq, Eq)]
+pub enum SshFailure {
+    Unreachable,
+    BeforeDispatch,
+    Interrupted,
+    Unknown,
+}
+
+impl SshFailure {
+    pub fn from_query(output: &std::process::Output) -> Self {
+        if !output.stdout.is_empty() {
+            return Self::Unknown;
+        }
+        Self::classify(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+    }
+
+    fn classify(code: Option<i32>, diagnostics: &str) -> Self {
+        if code != Some(255) || diagnostics.len() as u64 >= QUERY_OUTPUT_LIMIT {
+            return Self::Unknown;
+        }
+        let lines: Vec<_> = diagnostics
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.starts_with("debug1: ")
+                    && !line.starts_with("debug2: ")
+                    && !line.starts_with("debug3: ")
+            })
+            .collect();
+        let direct_failure = |line: &&str| {
+            line.starts_with("ssh: connect to host ")
+                && line
+                    .rsplit_once(": ")
+                    .is_some_and(|(_, reason)| CONNECT_FAILURES.contains(&reason))
+        };
+        let jump_failure = lines.split_first().is_some_and(|(first, rest)| {
+            first
+                .strip_prefix("channel 0: open failed: connect failed: ")
+                .is_some_and(|reason| CONNECT_FAILURES.contains(&reason))
+                && rest.iter().all(|line| {
+                    matches!(
+                        *line,
+                        "stdio forwarding failed"
+                            | "kex_exchange_identification: Connection closed by remote host"
+                            | "Connection closed by UNKNOWN port 65535"
+                    )
+                })
+        });
+        if (!lines.is_empty() && lines.iter().all(direct_failure)) || jump_failure {
+            return Self::Unreachable;
+        }
+        if lines.iter().any(|line| ssh_rejected(line)) {
+            return Self::BeforeDispatch;
+        }
+        let exchange_interrupted = |line: &str| {
+            matches!(
+                line,
+                "kex_exchange_identification: read: Connection reset by peer"
+                    | "kex_exchange_identification: Connection closed by remote host"
+                    | "ssh_exchange_identification: read: Connection reset by peer"
+                    | "ssh_exchange_identification: Connection closed by remote host"
+            )
+        };
+        let peer_interrupted = |line: &str| {
+            line.strip_prefix("Connection reset by ")
+                .or_else(|| line.strip_prefix("Connection closed by "))
+                .and_then(|peer| peer.rsplit_once(" port "))
+                .is_some_and(|(address, port)| !address.is_empty() && port.parse::<u16>().is_ok())
+        };
+        match lines.as_slice() {
+            [line] if exchange_interrupted(line) || peer_interrupted(line) => Self::Interrupted,
+            [exchange, peer] if exchange_interrupted(exchange) && peer_interrupted(peer) => {
+                Self::Interrupted
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn ssh_rejected(line: &str) -> bool {
+    line == "Host key verification failed."
+        || line == "hostname contains invalid characters"
+        || line.starts_with("ssh: Could not resolve hostname ")
+        || line.contains(": Bad configuration option: ")
+        || line
+            .split_once(": Permission denied (")
+            .is_some_and(|(_, methods)| methods.ends_with(")."))
 }
 
 pub struct Session {
@@ -192,6 +313,9 @@ impl Session {
                 token,
             }),
             Err(error) => {
+                if !contacted {
+                    input.lock().unwrap().take();
+                }
                 let code = ssh.finish().and_then(|status| status.code());
                 input.lock().unwrap().take();
                 let error = if matches!(code, Some(126 | 127)) {
@@ -202,7 +326,8 @@ impl Session {
                 let diagnostics = ssh.diagnostics();
                 Err(AcquireFailure {
                     message: with_diagnostics(error, &diagnostics),
-                    unreachable: !contacted && ssh_unreachable(code, &diagnostics),
+                    unreachable: !contacted
+                        && SshFailure::classify(code, &diagnostics) == SshFailure::Unreachable,
                 })
             }
         }

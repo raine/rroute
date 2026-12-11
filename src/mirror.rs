@@ -1,4 +1,4 @@
-use crate::{machine, protocol, setting};
+use crate::{machine, protocol};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -28,26 +28,10 @@ pub struct Candidate {
 
 impl Store {
     pub fn open(config: &machine::Config) -> io::Result<Self> {
-        let root = setting("RROUTE_ROOT")
-            .or_else(|| config.root.clone())
-            .map(PathBuf::from)
-            .ok_or_else(|| protocol::invalid("worker requires RROUTE_ROOT"))?;
-        if root == Path::new("/")
-            || !root.is_absolute()
-            || root.canonicalize()? != root
-            || !root.is_dir()
-        {
-            return Err(protocol::invalid(
-                "RROUTE_ROOT must be a canonical directory below /",
-            ));
-        }
+        let root = config.mirror_root()?;
         let state = machine::state_path()?.canonicalize()?;
         // A state directory inside the checkout hierarchy could be removed by sync.
-        if state.starts_with(&root) {
-            return Err(protocol::invalid(
-                "RROUTE_STATE must be outside RROUTE_ROOT",
-            ));
-        }
+        machine::check_state_location(&state, &root)?;
         for directory in ["mirrors", "sessions", "leases", "transfers"] {
             fs::create_dir_all(state.join(directory))?;
         }

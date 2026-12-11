@@ -15,19 +15,23 @@ use std::time::Duration;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 const READY: &[u8] = b"rroute-machine-v1\n";
 
-pub fn dispatch(command: &OsStr, args: &[OsString]) -> Result<(), String> {
+pub fn dispatch(command: &OsStr, args: &[OsString]) -> Result<u8, String> {
     if command == "_machine" {
-        return worker_query(args).map_err(|error| error.to_string());
+        return worker_query(args)
+            .map(|()| 0)
+            .map_err(|error| error.to_string());
     }
     let host = setting("RROUTE_HOST")
         .and_then(|host| ssh_host(&host))
         .ok_or("machine command requires a valid RROUTE_HOST")?;
     match args {
         [arg] if arg == "status" => {
-            let bytes = checked_query(&host, &[OsStr::new("status")])?;
-            if bytes != READY {
-                return Err("unexpected worker status response".into());
+            let output = status_query(&host)?;
+            if remote::SshFailure::from_query(&output) == remote::SshFailure::Unreachable {
+                eprintln!("rroute: {}", query_error(&host, &output));
+                return Ok(1);
             }
+            check_status(&host, output)?;
             println!("{host:?} is reachable");
         }
         [arg] if arg == "wake" => reach(&host)?,
@@ -37,13 +41,24 @@ pub fn dispatch(command: &OsStr, args: &[OsString]) -> Result<(), String> {
             if bytes != READY {
                 return Err("unexpected worker setup response".into());
             }
-            checked_query(&host, &[OsStr::new("status")])?
-                .eq(READY)
-                .then_some(())
-                .ok_or("unexpected noninteractive worker status response")?;
+            check_status(&host, status_query(&host)?)?;
             println!("{host:?} is ready");
         }
         _ => return Err(usage()),
+    }
+    Ok(0)
+}
+
+fn status_query(host: &OsStr) -> Result<std::process::Output, String> {
+    query(host, &[OsStr::new("status")], QUERY_TIMEOUT).map_err(|error| error.to_string())
+}
+
+fn check_status(host: &OsStr, output: std::process::Output) -> Result<(), String> {
+    if !output.status.success() {
+        return Err(query_error(host, &output).to_string());
+    }
+    if output.stdout != protocol::HELLO {
+        return Err("unexpected worker status response".into());
     }
     Ok(())
 }
@@ -69,7 +84,7 @@ fn query(host: &OsStr, args: &[&OsStr], timeout: Duration) -> io::Result<std::pr
     let worker = remote::worker();
     let mut command = vec![worker.as_os_str(), OsStr::new("_machine")];
     command.extend(args);
-    remote::query(host, &remote::shell_command(command), timeout)
+    remote::query(host, &remote::shell_command(command), timeout).map_err(io::Error::from)
 }
 
 pub fn reach(host: &OsStr) -> Result<(), String> {
@@ -86,13 +101,16 @@ pub fn remember_wake(host: &OsStr, data: &[u8]) {
 
 fn worker_query(args: &[OsString]) -> io::Result<()> {
     match args {
-        [arg] if arg == "status" => io::stdout().write_all(READY),
+        [arg] if arg == "status" => {
+            check_worker_config()?;
+            io::stdout().write_all(protocol::HELLO)
+        }
         [arg] if arg == "probe" => {
+            check_worker_config()?;
             let state = state_path()?;
-            make_state(&state)?;
             let _activity = activity()?;
             let mut out = io::stdout().lock();
-            out.write_all(READY)?;
+            out.write_all(protocol::HELLO)?;
             if let Some(info) = wake::worker_info(&state) {
                 writeln!(out, "{info}")?;
             }
@@ -104,6 +122,23 @@ fn worker_query(args: &[OsString]) -> io::Result<()> {
         }
         _ => Err(protocol::invalid(&usage())),
     }
+}
+
+fn check_worker_config() -> io::Result<()> {
+    let config = Config::load()?;
+    let root = config.mirror_root()?;
+    let state = resolve_directory(&state_path()?)?;
+    check_state_location(&state, &root)?;
+    check_access(&root, libc::W_OK | libc::X_OK)?;
+    let existing = state
+        .ancestors()
+        .find(|path| path.exists())
+        .ok_or_else(|| protocol::invalid("cannot locate worker state directory"))?;
+    check_access(existing, libc::W_OK | libc::X_OK)?;
+    if let Some(slots) = setting("RROUTE_SLOTS").or(config.slots) {
+        slot_count(&slots)?;
+    }
+    Ok(())
 }
 
 pub fn state_path() -> io::Result<PathBuf> {
@@ -147,6 +182,11 @@ fn resolve_directory(path: &Path) -> io::Result<PathBuf> {
     }
     match path.canonicalize() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Err(error),
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
             let Some((parent, name)) = path.parent().zip(path.file_name()) else {
                 return Err(error);
             };
@@ -156,15 +196,41 @@ fn resolve_directory(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub fn check_state_location(state: &Path, root: &Path) -> io::Result<()> {
+    if state.starts_with(root) {
+        return Err(protocol::invalid(
+            "RROUTE_STATE must be outside RROUTE_ROOT",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Config {
-    pub root: Option<OsString>,
+    root: Option<OsString>,
     pub slots: Option<OsString>,
     cache: Option<OsString>,
     path: Option<OsString>,
 }
 
 impl Config {
+    pub fn mirror_root(&self) -> io::Result<PathBuf> {
+        let root = setting("RROUTE_ROOT")
+            .or_else(|| self.root.clone())
+            .map(PathBuf::from)
+            .ok_or_else(|| protocol::invalid("worker requires RROUTE_ROOT"))?;
+        if root == Path::new("/")
+            || !root.is_absolute()
+            || root.canonicalize()? != root
+            || !root.is_dir()
+        {
+            return Err(protocol::invalid(
+                "RROUTE_ROOT must be a canonical directory below /",
+            ));
+        }
+        Ok(root)
+    }
+
     pub fn load() -> io::Result<Self> {
         let data = match fs::read(state_path()?.join("machine-v1")) {
             Ok(data) => data,
