@@ -900,6 +900,87 @@ fn sync_updates_the_working_tree_and_pulls_failed_check_logs() {
 }
 
 #[test]
+fn upload_skips_nested_repositories_at_or_below_literal_route_excludes() {
+    let fixture = Fixture::new();
+    fixture.git(&["config", "core.excludesFile", "/dev/null"]);
+    let checkout = fixture.0.join("local/checkout");
+    let mirror = fixture.0.join("remote/checkout");
+    let seed = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args([
+            "--",
+            "sh",
+            "-ec",
+            "mkdir -p 'vendor[1]/nested' assets;
+             touch 'vendor[1]/nested/worker-only' assets/stale",
+        ])
+        .output()
+        .unwrap();
+    assert_status(&seed, 0);
+    fs::create_dir(checkout.join("vendor[1]")).unwrap();
+    fixture.git(&["init", "-q", "vendor[1]/nested"]);
+    fs::write(checkout.join("vendor[1]/nested/client-only"), "").unwrap();
+    fs::create_dir(checkout.join("assets")).unwrap();
+    fs::write(checkout.join("assets/private"), "").unwrap();
+    fixture.git(&["add", "-f", "assets/private"]);
+    fs::write(
+        checkout.join("rroute.toml"),
+        r#"
+[routes.exact]
+argv = ["touch", "ran-exact"]
+excludes = ["/vendor[1]/nested", "/assets/private"]
+
+[routes.parent]
+argv = ["touch", "ran-parent"]
+excludes = ["vendor[1]"]
+
+[routes.prefix]
+argv = ["touch", "ran-prefix"]
+excludes = ["vendor[1]/nest", "vendor"]
+"#,
+    )
+    .unwrap();
+    let run = |route| {
+        route_command(&fixture, route)
+            .env("RROUTE", "1")
+            .output()
+            .unwrap()
+    };
+    for route in ["exact", "parent"] {
+        assert_status(&run(route), 0);
+        assert!(mirror.join(format!("ran-{route}")).exists());
+        assert!(mirror.join("vendor[1]/nested/worker-only").is_file());
+        assert!(!mirror.join("vendor[1]/nested/client-only").exists());
+        if route == "exact" {
+            assert!(mirror.join("assets").is_dir());
+            assert!(!mirror.join("assets/stale").exists());
+            assert!(!mirror.join("assets/private").exists());
+        }
+    }
+    let prefix = run("prefix");
+    assert_status(&prefix, 125);
+    assert!(String::from_utf8_lossy(&prefix.stderr).contains("syncing nested Git checkouts"));
+    assert!(!mirror.join("ran-prefix").exists());
+}
+
+#[test]
+fn upload_skips_nested_repositories_in_reserved_paths() {
+    let fixture = Fixture::new();
+    fixture.git(&["config", "core.excludesFile", "/dev/null"]);
+    for path in [".rroute-owner", "target/nested"] {
+        fixture.git(&["init", "-q", path]);
+    }
+    let output = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args(["--", "sh", "-ec", "test -f .rroute-owner; test ! -e target"])
+        .output()
+        .unwrap();
+    assert_status(&output, 0);
+}
+
+#[test]
 fn refuses_to_upload_into_an_unowned_directory() {
     let fixture = Fixture::new();
     let mirror = fixture.0.join("remote/checkout");

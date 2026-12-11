@@ -61,6 +61,15 @@ impl Checkout {
     }
 
     pub fn upload(&self, host: &OsStr, token: &OsStr, excludes: &[OsString]) -> io::Result<()> {
+        let excludes: Vec<_> = [OsStr::new(mirror::OWNER), OsStr::new("target")]
+            .into_iter()
+            .chain(excludes.iter().map(OsString::as_os_str))
+            .map(|path| {
+                let bytes = path.as_bytes();
+                Path::new(OsStr::from_bytes(bytes.strip_prefix(b"/").unwrap_or(bytes)))
+            })
+            .collect();
+        let is_excluded = |path: &Path| excludes.iter().any(|prefix| path.starts_with(prefix));
         let paths = git(
             &self.root,
             &[
@@ -84,28 +93,31 @@ impl Checkout {
             .filter(|path| !path.is_empty())
         {
             let relative = Path::new(OsStr::from_bytes(path));
-            let full = self.root.join(relative);
-            match full.symlink_metadata() {
-                Ok(meta) if meta.is_file() || meta.is_symlink() => {}
-                Ok(meta) => {
-                    if meta.is_dir() && full.join(".git").symlink_metadata().is_ok() {
-                        return Err(protocol::invalid(
-                            "syncing nested Git checkouts is unsupported",
-                        ));
+            if !is_excluded(relative) {
+                let full = self.root.join(relative);
+                match full.symlink_metadata() {
+                    Ok(meta) if meta.is_file() || meta.is_symlink() => {}
+                    Ok(meta) => {
+                        if meta.is_dir() && full.join(".git").symlink_metadata().is_ok() {
+                            return Err(protocol::invalid(
+                                "syncing nested Git checkouts is unsupported",
+                            ));
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+                files.insert(relative);
             }
-            files.insert(relative);
+            // The hide rules omit excluded paths while leaving their visible parents.
             directories.extend(
                 relative
                     .ancestors()
@@ -117,12 +129,8 @@ impl Checkout {
         let mut rsync = self.rsync(token, "upload");
         rsync.args(["--checksum", "--delete", "--delete-excluded", "--from0"]);
         rsync.arg("--filter=H .git");
-        for path in [OsStr::new(mirror::OWNER), OsStr::new("target")]
-            .into_iter()
-            .chain(excludes.iter().map(OsString::as_os_str))
-        {
-            let path = path.as_bytes();
-            let path = literal(path.strip_prefix(b"/").unwrap_or(path));
+        for path in excludes {
+            let path = literal(path.as_os_str().as_bytes());
             for prefix in [b"--filter=P /", b"--filter=H /"] {
                 let mut rule = prefix.to_vec();
                 rule.extend(&path);
