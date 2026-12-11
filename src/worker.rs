@@ -141,9 +141,14 @@ fn session(control: &Control) -> io::Result<()> {
         Ok(value) => value,
         Err(error) => return report(PRELAUNCH, &error),
     };
-    let completion = run(control, child)?;
+    let completion = run(control, child)
+        .and_then(|status| protocol::send(io::stdout().lock(), COMPLETE, &status));
+    #[cfg(target_os = "linux")]
+    if completion.is_err() {
+        terminate_descendants();
+    }
+    completion?;
     drop(slot);
-    protocol::send(io::stdout().lock(), COMPLETE, &completion)?;
 
     // Keep the checkout leased while the client pulls artifacts.
     let (tag, data) = control.receive()?;
@@ -226,7 +231,12 @@ fn clean(control: &Control, path: &Path, deadline: Instant, config: &machine::Co
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .and_then(|mut child| finish_group(control, &mut child, Some(deadline)))
+        .and_then(|mut child| {
+            let status = finish_group(control, &mut child, Some(deadline));
+            #[cfg(target_os = "linux")]
+            terminate_descendants();
+            status
+        })
         .is_ok_and(|status| status.success())
 }
 
@@ -355,7 +365,10 @@ fn run(control: &Control, mut child: std::process::Child) -> io::Result<[u8; 2]>
     out.join().unwrap()?;
     err.join().unwrap()?;
     #[cfg(target_os = "linux")]
-    reap_orphans(None)?;
+    {
+        reap_orphans(None)?;
+        control.check()?;
+    }
     Ok(match status.code() {
         Some(code) => [0, code as u8],
         None => [1, status.signal().unwrap() as u8],
@@ -387,8 +400,11 @@ fn finish_group(
     };
     // Keep the leader unreaped until after signaling so its PID cannot be reused.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
+    #[cfg(target_os = "linux")]
+    outcome?;
     let status = child.wait();
     reap_group(pid)?;
+    #[cfg(not(target_os = "linux"))]
     outcome?;
     status
 }
@@ -454,6 +470,54 @@ fn reap_orphans(leader: Option<libc::pid_t>) -> io::Result<bool> {
     }
     // A full batch may leave zombies ready to reap. Poll again without sleeping.
     Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_descendants() {
+    // The session thread owns the job's children. As each layer dies, the
+    // subreaper adopts the next, even across process groups and sessions.
+    let flags = libc::__WALL | libc::__WNOTHREAD;
+    let nonblocking = flags | libc::WNOHANG;
+    loop {
+        for _ in 0..64 {
+            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), nonblocking) } {
+                0 => break,
+                -1 if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) => return,
+                _ => {}
+            }
+        }
+        let mut signaled = false;
+        let mut reaped = false;
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name
+                    .to_str()
+                    .and_then(|name| name.parse::<libc::pid_t>().ok())
+                    .filter(|&pid| pid > 0)
+                else {
+                    continue;
+                };
+                // Zero identifies a live child of this thread. If it exits
+                // before kill, it stays waitable and pins its PID.
+                match unsafe { libc::waitpid(pid, std::ptr::null_mut(), nonblocking) } {
+                    0 => signaled |= unsafe { libc::kill(pid, libc::SIGKILL) } == 0,
+                    pid if pid > 0 => reaped = true,
+                    _ => {}
+                }
+            }
+        }
+        // The scan may have passed a descendant's PID before it was adopted.
+        // Rescan if we reaped a child while scanning.
+        if reaped {
+            continue;
+        }
+        if signaled {
+            unsafe { libc::waitpid(-1, std::ptr::null_mut(), flags) };
+        } else {
+            thread::sleep(TICK);
+        }
+    }
 }
 
 fn reap_group(pid: libc::pid_t) -> io::Result<()> {

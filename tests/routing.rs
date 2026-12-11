@@ -1421,3 +1421,84 @@ fn disconnect_cleans_up_the_group_and_replay_requires_automatic_opt_in() {
         assert_status(&next, 0);
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disconnect_reaps_detached_descendants_before_releasing_leases() {
+    let fixture = Fixture::new();
+    for phase in ["running", "draining"] {
+        let output = fixture
+            .command()
+            .env("RROUTE", "1")
+            .env("RROUTE_SLOTS", "1")
+            .env("FAKE_SSH", "drop")
+            .args([
+                "--",
+                "python3",
+                "-c",
+                r#"
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+holder = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+writer = subprocess.Popen(
+    [sys.executable, "-c", 'import time; time.sleep(8); open("target/escaped", "w").close()'],
+    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+with Path("target/pids").open("w") as pids:
+    print(os.getpid(), writer.pid, file=pids)
+if sys.argv[2] == "draining":
+    deadline = time.monotonic() + 4
+    leader = Path("/proc") / sys.argv[1]
+    while leader.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if leader.exists():
+        sys.exit("leader was not reaped")
+print("disconnect now", flush=True)
+writer.wait()
+"""
+Path("target").mkdir(exist_ok=True)
+child = subprocess.Popen(
+    [sys.executable, "-c", holder, str(os.getpid()), sys.argv[1]],
+    preexec_fn=os.setpgrp,
+)
+if sys.argv[1] == "running":
+    child.wait()
+"#,
+                phase,
+            ])
+            .output()
+            .unwrap();
+        assert_status(&output, 125);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outcome unknown"));
+
+        let next = fixture
+            .command()
+            .env("RROUTE", "1")
+            .env("RROUTE_SLOTS", "1")
+            .env("RROUTE_CHECKOUT_WAIT", "3")
+            .env("RROUTE_SLOT_WAIT", "0")
+            .args([
+                "--",
+                "sh",
+                "-ec",
+                "read holder writer < target/pids
+                 test ! -e /proc/\"$holder\"
+                 test ! -e /proc/\"$writer\"
+                 test ! -e target/escaped
+                 rm target/pids",
+            ])
+            .output()
+            .unwrap();
+        assert_status(&next, 0);
+    }
+}
