@@ -4,6 +4,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Run formatting, Clippy, and tests locally.
 check: check-fast-readonly clippy test
 
+# Build the working checkout through the installed router.
+build:
+    rroute exec -- cargo build --locked
+
 # Check formatting without modifying source files or building the crate.
 check-fast-readonly:
     @checkle run format-check
