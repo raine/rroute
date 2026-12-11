@@ -346,10 +346,16 @@ fn run(control: &Control, mut child: std::process::Child) -> io::Result<[u8; 2]>
     let status = finish_group(control, &mut child, None)?;
     while !out.is_finished() || !err.is_finished() {
         control.check()?;
+        #[cfg(target_os = "linux")]
+        if reap_orphans(None)? {
+            continue;
+        }
         thread::sleep(TICK);
     }
     out.join().unwrap()?;
     err.join().unwrap()?;
+    #[cfg(target_os = "linux")]
+    reap_orphans(None)?;
     Ok(match status.code() {
         Some(code) => [0, code as u8],
         None => [1, status.signal().unwrap() as u8],
@@ -369,7 +375,7 @@ fn finish_group(
         match control.check().and_then(|()| exited(pid)) {
             Ok(false) => {
                 #[cfg(target_os = "linux")]
-                match reap_orphans(pid) {
+                match reap_orphans(Some(pid)) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => break Err(error),
@@ -418,23 +424,32 @@ fn waitable_exit(
 }
 
 #[cfg(target_os = "linux")]
-fn reap_orphans(leader: libc::pid_t) -> io::Result<bool> {
+fn reap_orphans(leader: Option<libc::pid_t>) -> io::Result<bool> {
     // The session thread runs one managed child at a time. This wait excludes
     // other threads' direct children and leaves the current leader waitable.
     // Bound the batch so orphan exits cannot starve the control and deadline checks.
     for _ in 0..64 {
-        let Some(pid) = waitable_exit(libc::P_ALL, 0, libc::__WNOTHREAD)? else {
-            return Ok(false);
-        };
-        if pid == leader {
-            return Ok(true);
-        }
-        let flags = libc::WNOHANG | libc::__WNOTHREAD;
-        if unsafe { libc::waitpid(pid, std::ptr::null_mut(), flags) } == -1 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+        let pid = if let Some(leader) = leader {
+            match waitable_exit(libc::P_ALL, 0, libc::__WNOTHREAD)? {
+                Some(pid) if pid == leader => return Ok(true),
+                Some(pid) => pid,
+                None => return Ok(false),
             }
+        } else {
+            -1
+        };
+        let flags = libc::WNOHANG | libc::__WNOTHREAD;
+        match unsafe { libc::waitpid(pid, std::ptr::null_mut(), flags) } {
+            0 => return Ok(false),
+            -1 => {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ECHILD) if leader.is_none() => return Ok(false),
+                    Some(libc::EINTR) => {}
+                    _ => return Err(error),
+                }
+            }
+            _ => {}
         }
     }
     // A full batch may leave zombies ready to reap. Poll again without sleeping.

@@ -1186,6 +1186,58 @@ sys.exit(42)
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn worker_reaps_orphans_while_draining_output() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args([
+            "--",
+            "python3",
+            "-c",
+            r#"
+import os
+import subprocess
+import sys
+
+holder = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+def wait_until_gone(pid):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    raise SystemExit(f"PID {pid} still present: " + Path(f"/proc/{pid}/stat").read_text())
+
+wait_until_gone(int(sys.argv[1]))
+pid = int(subprocess.check_output([
+    "sh", "-c",
+    '(while kill -0 "$$" 2>/dev/null; do sleep 0.02; done; exec sleep 0.1) >/dev/null & echo $!',
+]))
+wait_until_gone(pid)
+print("drained")
+"""
+subprocess.Popen([sys.executable, "-c", holder, str(os.getpid())], start_new_session=True)
+sys.exit(42)
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert_status(&output, 42);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(output.stdout, b"drained\n");
+}
+
+#[test]
 fn disconnect_cleans_up_the_group_and_replay_requires_automatic_opt_in() {
     for (mode, replay, expected) in [("auto", false, 125), ("auto", true, 0), ("1", true, 125)] {
         let fixture = Fixture::new();
