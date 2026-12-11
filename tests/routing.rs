@@ -186,6 +186,72 @@ fn named_routes_prepare_forward_and_pull_after_failure() {
 }
 
 #[test]
+fn named_route_skips_pulls_only_for_configured_normal_remote_exits() {
+    for (mode, skip_codes, outcome, expected, pulled) in [
+        ("1", "skip_pull_exit_codes = [78, 143]", "78", 78, false),
+        ("auto", "skip_pull_exit_codes = [78, 143]", "78", 7, false),
+        ("1", "skip_pull_exit_codes = [78, 143]", "1", 1, true),
+        ("1", "", "78", 78, true),
+        ("1", "skip_pull_exit_codes = [15, 143]", "signal", 143, true),
+    ] {
+        let fixture = Fixture::new();
+        let seed = fixture
+            .command()
+            .env("RROUTE", "1")
+            .args([
+                "--",
+                "sh",
+                "-ec",
+                "mkdir -p target/logs; echo old > target/logs/remote-only",
+            ])
+            .output()
+            .unwrap();
+        assert_status(&seed, 0);
+
+        let checkout = fixture.0.join("local/checkout");
+        fs::write(
+            checkout.join("rroute.toml"),
+            format!(
+                r#"
+[routes.check]
+argv = ["sh", "-ec", 'test "$RROUTE_SIDE" = local; exit 7', "fixture"]
+remote_argv = ["sh", "-ec", 'case "$1" in 1) echo fresh > target/logs/remote-only;; signal) kill -TERM $$;; esac; exit "$1"', "fixture"]
+pull = ["target/logs/"]
+retry_exit_codes = [78]
+{skip_codes}
+"#
+            ),
+        )
+        .unwrap();
+        let output = route_command(&fixture, "check")
+            .env("RROUTE", mode)
+            .args(["--", outcome])
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        if mode == "auto" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("remote command exited 78; running locally")
+            );
+        }
+
+        let contents = if outcome == "1" { "fresh\n" } else { "old\n" };
+        let relative = "target/logs/remote-only";
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("remote/checkout").join(relative)).unwrap(),
+            contents
+        );
+        let local = checkout.join(relative);
+        if pulled {
+            assert_eq!(fs::read_to_string(local).unwrap(), contents);
+        } else {
+            assert!(!checkout.join("target/logs").exists());
+        }
+    }
+}
+
+#[test]
 fn invalid_route_modes_and_pull_paths_fail_before_prepare_or_ssh() {
     let fixture = route_fixture();
     for (key, value) in [

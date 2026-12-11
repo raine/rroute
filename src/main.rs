@@ -89,6 +89,7 @@ struct Invocation {
     local_only: Option<String>,
     replay: bool,
     retry_exit_codes: Vec<u8>,
+    skip_pull_exit_codes: Vec<u8>,
     pull: BTreeSet<String>,
     no_wake: bool,
     excludes: Vec<OsString>,
@@ -247,7 +248,10 @@ impl Invocation {
             Ok(()) => session.run(&request),
             Err(error) => Err(error),
         };
-        if result.is_ok() {
+        if result.as_ref().is_ok_and(|completion| match completion {
+            remote::Completion::Exit(code) => !self.skip_pull_exit_codes.contains(code),
+            remote::Completion::Signal(_) => true,
+        }) {
             for path in &self.pull {
                 if let Err(error) = checkout.pull(&host, &session.token, path) {
                     eprintln!("rroute: cannot pull {path}: {error}");

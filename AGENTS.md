@@ -71,6 +71,7 @@ cwd = "root"
 prepare = ["python3", "scripts/prepare-check.py"]
 remote_env = { REQUIRE_PARITY = "1" }
 pull = ["target/check-logs/"]
+skip_pull_exit_codes = [78]
 excludes = ["history"]
 
 [routes.nextest]
@@ -110,7 +111,11 @@ false. The remote command may already have run. Both kinds of local retry
 reuse the prepare result.
 
 Pulls run after remote completion, including failures, while the mirror is
-still leased. Use ASCII letters, digits, dots, underscores, or hyphens in
+still leased. Set `skip_pull_exit_codes` on a named route to skip pulls after
+the listed normal remote exits in both automatic and forced-remote mode.
+It defaults to an empty list. Use it for exits that occur before the command
+produces fresh artifacts. `retry_exit_codes` still controls local retry.
+Use ASCII letters, digits, dots, underscores, or hyphens in
 checkout-relative directory names. Components cannot start with a hyphen.
 A final slash is optional.
 `rroute exec --pull target/check-logs/ -- COMMAND` uses the same pull

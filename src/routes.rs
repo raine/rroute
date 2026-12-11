@@ -35,6 +35,8 @@ struct Route {
     excludes: Vec<String>,
     #[serde(default)]
     pull: Vec<String>,
+    #[serde(default)]
+    skip_pull_exit_codes: Vec<u8>,
 }
 
 #[derive(Default, Deserialize)]
@@ -144,6 +146,7 @@ pub fn run(mut args: &[OsString]) -> Result<u8, String> {
         replay: route.replay_local,
         retry_exit_codes: route.retry_exit_codes,
         excludes: route.excludes.into_iter().map(OsString::from).collect(),
+        skip_pull_exit_codes: route.skip_pull_exit_codes,
         pull,
         no_wake,
     }
