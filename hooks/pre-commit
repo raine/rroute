@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+formatter="$(git rev-parse --git-common-dir)/rroute-tools/node_modules/.bin/git-format-staged"
+if [[ ! -x "$formatter" ]]; then
+  echo 'error: install the staged formatter with just install-quality-tools' >&2
+  exit 1
+fi
+
+# The formatter reads Git paths and applies a patch with Git's default diff prefixes.
+config_index=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_${config_index}=core.quotePath" "GIT_CONFIG_VALUE_${config_index}=false"
+config_index=$((config_index + 1))
+export "GIT_CONFIG_KEY_${config_index}=diff.noprefix" "GIT_CONFIG_VALUE_${config_index}=false"
+export GIT_CONFIG_COUNT=$((config_index + 1))
+
+exec "$formatter" --formatter 'rustfmt --edition 2024 --emit stdout' '*.rs'

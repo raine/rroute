@@ -1,0 +1,14 @@
+[[check]]
+name = "format-check"
+mode = "rustfmt"
+command = ["cargo", "fmt", "--", "--check"]
+
+[[check]]
+name = "clippy"
+mode = "cargo"
+command = ["cargo", "clippy", "--locked", "--all-targets", "--message-format=json", "--", "-D", "warnings"]
+
+[[check]]
+name = "test"
+mode = "nextest"
+command = ["cargo", "nextest", "run", "--locked", "--all-targets", "--no-fail-fast", "--no-tests=warn", "--status-level", "fail"]
