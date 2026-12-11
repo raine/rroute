@@ -13,3 +13,8 @@ argv = ["python3", "consumer.py", "nextest"]
 prepare = ["python3", "prepare.py"]
 cwd = "root-only"
 retry_exit_codes = [4, 132]
+
+[routes.repeatable]
+argv = ["python3", "consumer.py", "repeatable"]
+prepare = ["python3", "prepare.py"]
+replay_local = true

@@ -291,6 +291,39 @@ fn named_route_retries_only_configured_normal_exits_in_automatic_mode() {
 }
 
 #[test]
+fn named_route_replay_for_lost_completion_requires_automatic_opt_in() {
+    for (name, mode, ssh, expected, sides) in [
+        ("nextest", "auto", "disconnect", 125, &["remote"][..]),
+        ("repeatable", "auto", "disconnect", 7, &["remote", "local"]),
+        ("repeatable", "1", "disconnect", 125, &["remote"]),
+        ("repeatable", "auto", "", 255, &["remote"]),
+    ] {
+        let fixture = route_fixture();
+        let output = route_command(&fixture, name)
+            .env("RROUTE", mode)
+            .env("FAKE_SSH", ssh)
+            .args(["--", "exit-255"])
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("outcome unknown"),
+            ssh == "disconnect"
+        );
+        let records = route_records(&output);
+        assert_eq!(records.len(), sides.len());
+        for (record, &side) in records.iter().zip(sides) {
+            assert_eq!(record["side"], side);
+            assert_eq!(record["env"]["CHANGED"], "exit-255");
+        }
+        assert_eq!(
+            fs::read(fixture.0.join("local/checkout/target/prepare-count")).unwrap(),
+            b"prepare\n"
+        );
+    }
+}
+
+#[test]
 fn status_and_no_wake_leave_wake_cache_alone() {
     let fixture = Fixture::new();
     fs::write(

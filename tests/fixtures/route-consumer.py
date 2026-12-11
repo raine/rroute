@@ -23,5 +23,7 @@ if side == "remote":
     (logs / ".GIT" / "config").write_text("worker\n")
     if "signal" in sys.argv:
         os.kill(os.getpid(), signal.SIGILL)
+    if "exit-255" in sys.argv:
+        sys.exit(255)
     sys.exit(4)
 sys.exit(7)

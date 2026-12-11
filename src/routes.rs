@@ -28,6 +28,8 @@ struct Route {
     #[serde(default)]
     remote_env: BTreeMap<String, String>,
     #[serde(default)]
+    replay_local: bool,
+    #[serde(default)]
     retry_exit_codes: Vec<u8>,
     #[serde(default)]
     excludes: Vec<String>,
@@ -139,11 +141,11 @@ pub fn run(mut args: &[OsString]) -> Result<u8, String> {
         local_cwd,
         checkout: Some(checkout),
         local_only,
+        replay: route.replay_local,
         retry_exit_codes: route.retry_exit_codes,
         excludes: route.excludes.into_iter().map(OsString::from).collect(),
         pull,
         no_wake,
-        ..Invocation::default()
     }
     .execute(mode)
 }

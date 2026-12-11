@@ -104,11 +104,15 @@ router or worker. Use `RROUTE_SIDE` in recipes to select side-specific
 steps. Invoke nested scripts directly or through `rroute exec`.
 
 `retry_exit_codes` applies to a confirmed remote exit in automatic mode.
-The local retry reuses the prepare result. Pulls run after remote
-completion, including failures, while the mirror is still leased. Each
-pull names a checkout-relative directory using ASCII letters, digits, dots,
-underscores, or hyphens in its components. Components cannot start with a
-hyphen. A final slash is optional.
+Set `replay_local = true` on a repeatable route to allow automatic local
+replay when the remote outcome is unknown after dispatch. It defaults to
+false. The remote command may already have run. Both kinds of local retry
+reuse the prepare result.
+
+Pulls run after remote completion, including failures, while the mirror is
+still leased. Use ASCII letters, digits, dots, underscores, or hyphens in
+checkout-relative directory names. Components cannot start with a hyphen.
+A final slash is optional.
 `rroute exec --pull target/check-logs/ -- COMMAND` uses the same pull
 behavior.
 
