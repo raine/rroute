@@ -1134,6 +1134,58 @@ fn mirror_stays_leased_until_pull_finishes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn worker_reaps_orphans_before_the_command_exits() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args([
+            "--",
+            "python3",
+            "-c",
+            r#"
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+pids = [
+    int(subprocess.check_output(
+        ["sh", "-c", """
+            (while kill -0 "$$" 2>/dev/null; do sleep 0.02; done
+             exec sleep 0.1) >/dev/null &
+            echo $!
+        """],
+        start_new_session=detached,
+    ))
+    for detached in (False, True)
+]
+deadline = time.monotonic() + 3
+while pids:
+    for pid in pids[:]:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pids.remove(pid)
+    if pids and time.monotonic() >= deadline:
+        for pid in pids:
+            try:
+                print(Path(f"/proc/{pid}/stat").read_text(), file=sys.stderr)
+            except FileNotFoundError:
+                pass
+        sys.exit(1)
+    time.sleep(0.02)
+sys.exit(42)
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert_status(&output, 42);
+}
+
+#[test]
 fn disconnect_cleans_up_the_group_and_replay_requires_automatic_opt_in() {
     for (mode, replay, expected) in [("auto", false, 125), ("auto", true, 0), ("1", true, 125)] {
         let fixture = Fixture::new();
