@@ -69,6 +69,7 @@ impl Fixture {
             .env_remove("RROUTE_WAKE_WAIT")
             .env_remove("RROUTE_WAKE_RELAY")
             .env_remove("FAKE_SSH")
+            .env_remove("FIXTURE_TRANSFER_PATH")
             .env_remove("WAKE_TARGET");
         command
     }
@@ -1129,6 +1130,88 @@ fn sync_updates_the_working_tree_and_pulls_failed_check_logs() {
     }
     assert_eq!(fs::read(mirror.join(".rroute-owner")).unwrap(), owner);
     assert_eq!(fs::read(mirror.join("history/remote")).unwrap(), b"keep");
+}
+
+#[test]
+fn rejects_unsupported_rsync_before_transferring_or_dispatching() {
+    let fixture = Fixture::new();
+    let checkout = fixture.0.join("local/checkout");
+    let mirror = fixture.0.join("remote/checkout");
+    let run = || {
+        let mut command = fixture.command();
+        command.args([
+            "--pull",
+            "target/logs",
+            "--",
+            "sh",
+            "-ec",
+            r#"echo "$RROUTE_SIDE"
+               if [ "$RROUTE_SIDE" = local ]; then exit 7; fi
+               mkdir -p target/logs
+               cp input target/logs/result
+               exit 42"#,
+        ]);
+        command
+    };
+    fs::write(checkout.join("input"), "original").unwrap();
+    assert_status(&run().env("RROUTE", "1").output().unwrap(), 42);
+    let owner = fs::read(mirror.join(".rroute-owner")).unwrap();
+    fs::write(mirror.join("canary"), "canary").unwrap();
+    fs::write(checkout.join("input"), "edited").unwrap();
+
+    let old = fixture.0.join("old");
+    fs::create_dir(&old).unwrap();
+    let binary = old.join("rsync");
+    fs::write(&binary, include_str!("fixtures/openrsync.sh")).unwrap();
+    fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = format!(
+        "{}:{}:{}",
+        old.display(),
+        fixture.0.join("bin").display(),
+        env::var("PATH").unwrap()
+    );
+    for (side, path) in [("client", "PATH"), ("worker", "FIXTURE_TRANSFER_PATH")] {
+        for (mode, code, stdout) in [("1", 125, b"".as_slice()), ("auto", 7, b"local\n")] {
+            let ssh_calls = fixture.ssh_calls();
+            let output = run()
+                .env(path, &old_path)
+                .env("RROUTE", mode)
+                .output()
+                .unwrap();
+            assert_status(&output, code);
+            assert_eq!(output.stdout, stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("{side} requires rsync 3")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("openrsync: protocol version 29"),
+                "{stderr}"
+            );
+            if side == "client" {
+                assert_eq!(fixture.ssh_calls(), ssh_calls);
+            }
+            assert!(!fixture.0.join("unsupported-transfer").exists());
+            assert_eq!(fs::read(mirror.join(".rroute-owner")).unwrap(), owner);
+            assert_eq!(fs::read(mirror.join("canary")).unwrap(), b"canary");
+            for path in [
+                mirror.join("input"),
+                mirror.join("target/logs/result"),
+                checkout.join("target/logs/result"),
+            ] {
+                assert_eq!(fs::read(path).unwrap(), b"original");
+            }
+        }
+    }
+
+    assert_status(&run().env("RROUTE", "1").output().unwrap(), 42);
+    assert_eq!(fs::read(mirror.join(".rroute-owner")).unwrap(), owner);
+    assert!(!mirror.join("canary").exists());
+    assert_eq!(
+        fs::read(checkout.join("target/logs/result")).unwrap(),
+        b"edited"
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@ mod mirror;
 mod protocol;
 mod remote;
 mod routes;
+mod rsync;
 mod sync;
 mod worker;
 
@@ -234,6 +235,9 @@ impl Invocation {
         let acquire = checkout
             .acquire_request(!self.no_wake)
             .map_err(|error| Prelaunch(error.to_string()))?;
+        checkout
+            .check_upload_rsync()
+            .map_err(|error| Prelaunch(format!("cannot upload checkout: {error}")))?;
         let mut session = match remote::Session::acquire(&host, &acquire) {
             Err(error) if !self.no_wake && error.unreachable => {
                 machine::reach(&host).map_err(Prelaunch)?;

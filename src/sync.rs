@@ -1,11 +1,9 @@
-use crate::{mirror, protocol, remote};
+use crate::{mirror, protocol, remote, rsync};
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -60,7 +58,12 @@ impl Checkout {
         Vec::new()
     }
 
+    pub fn check_upload_rsync(&self) -> io::Result<()> {
+        rsync::require_v3(rsync::command(&self.root, None)?, "client")
+    }
+
     pub fn upload(&self, host: &OsStr, token: &OsStr, excludes: &[OsString]) -> io::Result<()> {
+        self.check_upload_rsync()?;
         let excludes: Vec<_> = [OsStr::new(mirror::OWNER), OsStr::new("target")]
             .into_iter()
             .chain(excludes.iter().map(OsString::as_os_str))
@@ -126,7 +129,8 @@ impl Checkout {
             );
         }
 
-        let mut rsync = self.rsync(token, "upload");
+        let mut rsync = rsync::command(&self.root, None)?;
+        self.configure_rsync(&mut rsync, token, "upload");
         rsync.args(["--checksum", "--delete", "--delete-excluded", "--from0"]);
         rsync.arg("--filter=H .git");
         for path in excludes {
@@ -160,15 +164,9 @@ impl Checkout {
 
     pub fn pull(&self, host: &OsStr, token: &OsStr, path: &str) -> io::Result<()> {
         let directory = mirror::artifact_dir(&self.root, path, true)?;
-        let mut rsync = self.rsync(token, "pull");
-        unsafe {
-            rsync.pre_exec(move || {
-                if libc::fchdir(directory.as_raw_fd()) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        rsync::require_v3(rsync::command(&self.root, Some(&directory))?, "client")?;
+        let mut rsync = rsync::command(&self.root, Some(&directory))?;
+        self.configure_rsync(&mut rsync, token, "pull");
         transfer_status(
             rsync
                 .args([
@@ -185,7 +183,7 @@ impl Checkout {
         )
     }
 
-    fn rsync(&self, token: &OsStr, direction: &str) -> Command {
+    fn configure_rsync(&self, command: &mut Command, token: &OsStr, direction: &str) {
         let worker = remote::worker();
         let remote_command = remote::shell_command([
             &*worker,
@@ -194,7 +192,6 @@ impl Checkout {
             token,
             OsStr::new(direction),
         ]);
-        let mut command = Command::new("rsync");
         command
             .args([
                 "-a",
@@ -205,9 +202,7 @@ impl Checkout {
             ])
             .arg(remote_command)
             .env_remove("RSYNC_PROTECT_ARGS")
-            .env_remove("RSYNC_OLD_ARGS")
-            .current_dir(&self.root);
-        command
+            .env_remove("RSYNC_OLD_ARGS");
     }
 }
 

@@ -2,7 +2,7 @@ use crate::protocol::{
     self, ACQUIRE, COMPLETE, CONTACT, ERROR, HEARTBEAT, HELLO, INVENTORY, PRELAUNCH, READY,
     RELEASE, RUN, STDERR, STDOUT,
 };
-use crate::{machine, mirror::Store};
+use crate::{machine, mirror::Store, rsync};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -190,7 +190,10 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
     } else {
         None
     };
-    let mut command = Command::new("rsync");
+    let mut version = rsync::command(path, directory.as_ref())?;
+    config.apply(&mut version);
+    rsync::require_v3(version, "worker")?;
+    let mut command = rsync::command(path, directory.as_ref())?;
     config.apply(&mut command);
     activity.inherit(&mut command);
     match (artifact, &directory) {
@@ -200,16 +203,10 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
             .arg(format!("./{relative}/")),
         (None, _) => command.args(rsync),
     };
-    command.current_dir(path);
     // Keep the transfer pinned even if rsync forks or the SSH session exits.
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(transfer.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(directory) = &directory
-                && libc::fchdir(directory.as_raw_fd()) == -1
-            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

@@ -30,6 +30,8 @@ def mirror(path):
 
 if command[1] == "_transfer":
     command[2] = str(mirror(command[2]))
+    if path := os.environ.get("FIXTURE_TRANSFER_PATH"):
+        os.environ["PATH"] = path
     if command[4] == "pull" and mode == "hold-pull":
         (root / "pull-started").touch()
         deadline = time.monotonic() + 10
