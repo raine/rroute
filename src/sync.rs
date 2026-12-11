@@ -59,7 +59,7 @@ impl Checkout {
     }
 
     pub fn check_upload_rsync(&self) -> io::Result<()> {
-        rsync::require_v3(rsync::command(&self.root, None)?, "client")
+        rsync::require_supported(rsync::command(&self.root, None)?, "client")
     }
 
     pub fn upload(&self, host: &OsStr, token: &OsStr, excludes: &[OsString]) -> io::Result<()> {
@@ -164,7 +164,7 @@ impl Checkout {
 
     pub fn pull(&self, host: &OsStr, token: &OsStr, path: &str) -> io::Result<()> {
         let directory = mirror::artifact_dir(&self.root, path, true)?;
-        rsync::require_v3(rsync::command(&self.root, Some(&directory))?, "client")?;
+        rsync::require_supported(rsync::command(&self.root, Some(&directory))?, "client")?;
         let mut rsync = rsync::command(&self.root, Some(&directory))?;
         self.configure_rsync(&mut rsync, token, "pull");
         transfer_status(

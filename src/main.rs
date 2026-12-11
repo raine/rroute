@@ -35,7 +35,7 @@ fn main() -> ExitCode {
             and RROUTE_SLOT_WAIT set the worker wait limits in seconds (300 and 20).\n\
             Use the same state directory and slot count for all workers on a host.\n\
             RROUTE_MBX selects the mirror cleanup executable (default: mbx).\n\n\
-            Checkout sync requires Git and rsync 3 on both hosts.\n\
+            Checkout sync requires Git and rsync 3.1 or later in the 3.x series on both hosts.\n\
             Named routes are configured in rroute.toml at the Git checkout root.\n\
             --exclude PATH leaves a checkout-relative path out of sync.\n\
             --pull PATH copies a checkout-relative directory after remote completion.\n\

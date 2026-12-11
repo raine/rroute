@@ -1133,7 +1133,16 @@ fn sync_updates_the_working_tree_and_pulls_failed_check_logs() {
 }
 
 #[test]
-fn rejects_unsupported_rsync_before_transferring_or_dispatching() {
+fn rejects_openrsync_before_transferring_or_dispatching() {
+    assert_rsync_rejected("openrsync: protocol version 29\nrsync version 2.6.9 compatible");
+}
+
+#[test]
+fn rejects_rsync_3_0_before_transferring_or_dispatching() {
+    assert_rsync_rejected("rsync  version 3.0.9  protocol version 30");
+}
+
+fn assert_rsync_rejected(banner: &str) {
     let fixture = Fixture::new();
     let checkout = fixture.0.join("local/checkout");
     let mirror = fixture.0.join("remote/checkout");
@@ -1162,7 +1171,7 @@ fn rejects_unsupported_rsync_before_transferring_or_dispatching() {
     let old = fixture.0.join("old");
     fs::create_dir(&old).unwrap();
     let binary = old.join("rsync");
-    fs::write(&binary, include_str!("fixtures/openrsync.sh")).unwrap();
+    fs::write(&binary, include_str!("fixtures/unsupported-rsync.sh")).unwrap();
     fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
     let old_path = format!(
         "{}:{}:{}",
@@ -1175,6 +1184,7 @@ fn rejects_unsupported_rsync_before_transferring_or_dispatching() {
             let ssh_calls = fixture.ssh_calls();
             let output = run()
                 .env(path, &old_path)
+                .env("FIXTURE_RSYNC_VERSION", banner)
                 .env("RROUTE", mode)
                 .output()
                 .unwrap();
@@ -1182,13 +1192,10 @@ fn rejects_unsupported_rsync_before_transferring_or_dispatching() {
             assert_eq!(output.stdout, stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains(&format!("{side} requires rsync 3")),
+                stderr.contains(&format!("{side} requires rsync 3.1")),
                 "{stderr}"
             );
-            assert!(
-                stderr.contains("openrsync: protocol version 29"),
-                "{stderr}"
-            );
+            assert!(stderr.contains(banner.lines().next().unwrap()), "{stderr}");
             if side == "client" {
                 assert_eq!(fixture.ssh_calls(), ssh_calls);
             }

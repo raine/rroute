@@ -1,6 +1,6 @@
 mod wake;
 
-use crate::{protocol, remote, setting, ssh_host, usage};
+use crate::{protocol, remote, rsync, setting, ssh_host, usage};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -322,28 +322,28 @@ fn setup(
     make_state(&state)?;
     fs::create_dir_all(&cache)?;
     check_access(&cache, libc::W_OK | libc::X_OK)?;
-    for tool in ["mbx", "git", "rsync"] {
-        let output = Command::new(tool)
-            .arg("--version")
+    let setup_command = |tool: &str| {
+        let mut command = Command::new(tool);
+        command
             .env("PATH", &path)
             .env("MBX_CACHE_DIR", &cache)
             .current_dir(&home)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        command
+    };
+    for tool in ["mbx", "git"] {
+        let output = setup_command(tool)
+            .arg("--version")
             .output()
             .map_err(|error| io::Error::other(format!("cannot run {tool}: {error}")))?;
-        if !output.status.success()
-            || (tool == "rsync"
-                && !String::from_utf8_lossy(&output.stdout)
-                    .split_ascii_whitespace()
-                    .nth(2)
-                    .is_some_and(|version| version.starts_with("3.")))
-        {
+        if !output.status.success() {
             return Err(io::Error::other(format!(
                 "{tool} readiness check failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
     }
+    rsync::require_supported(setup_command("rsync"), "worker")?;
     let data = protocol::encode_args(&[root.into(), slots.into(), cache.into(), path])?;
     let config = state.join("machine-v1");
     if fs::read(&config).ok().as_deref() != Some(&data) {

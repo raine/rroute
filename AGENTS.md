@@ -28,10 +28,10 @@ install -m 755 target/debug/rroute "$HOME/.local/bin/rroute"
 ```
 
 Add the install directory to the client's PATH. Both machines need Git and
-rsync 3 on PATH. The Linux worker needs Rustup and a C toolchain, and its
-noninteractive SSH environment must resolve Cargo and the installed
-`rroute`. The client can set `RROUTE_WORKER` to an absolute path on the
-worker.
+rsync 3.1 or later in the 3.x series on PATH. The Linux worker needs Rustup and
+a C toolchain. Its noninteractive SSH environment must resolve Cargo and the
+installed `rroute`. The client can set `RROUTE_WORKER` to an absolute path
+on the worker.
 
 Set `RROUTE_ROOT` in the worker environment to an existing, canonical,
 writable directory on Linux. The worker creates the mirror at the client's

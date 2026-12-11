@@ -192,7 +192,7 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
     };
     let mut version = rsync::command(path, directory.as_ref())?;
     config.apply(&mut version);
-    rsync::require_v3(version, "worker")?;
+    rsync::require_supported(version, "worker")?;
     let mut command = rsync::command(path, directory.as_ref())?;
     config.apply(&mut command);
     activity.inherit(&mut command);

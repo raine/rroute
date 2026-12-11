@@ -22,12 +22,13 @@ pub fn command(root: &Path, directory: Option<&File>) -> io::Result<Command> {
     Ok(command)
 }
 
-pub fn require_v3(mut command: Command, side: &str) -> io::Result<()> {
+pub fn require_supported(mut command: Command, side: &str) -> io::Result<()> {
+    let requirement = format!("{side} requires rsync 3.1 or later in the 3.x series");
     let output = command
         .arg("--version")
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| io::Error::other(format!("{side} requires rsync 3: {error}")))?;
+        .map_err(|error| io::Error::other(format!("{requirement}: {error}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if output.status.success()
         && let Some(line) = stdout.lines().next()
@@ -35,9 +36,7 @@ pub fn require_v3(mut command: Command, side: &str) -> io::Result<()> {
         let mut fields = line.split_ascii_whitespace();
         if fields.next() == Some("rsync")
             && fields.next() == Some("version")
-            && fields
-                .next()
-                .is_some_and(|version| version.starts_with("3."))
+            && fields.next().is_some_and(supported_version)
         {
             return Ok(());
         }
@@ -51,7 +50,7 @@ pub fn require_v3(mut command: Command, side: &str) -> io::Result<()> {
         .collect::<Vec<_>>()
         .join("; ");
     Err(io::Error::other(format!(
-        "{side} requires rsync 3 (rsync --version: {}; {})",
+        "{requirement} (rsync --version: {}; {})",
         output.status,
         if detail.is_empty() {
             "no version output"
@@ -59,4 +58,26 @@ pub fn require_v3(mut command: Command, side: &str) -> io::Result<()> {
             &detail
         }
     )))
+}
+
+fn supported_version(version: &str) -> bool {
+    // Both endpoints need --ignore-missing-args for artifact pulls.
+    let mut parts = version.split('.');
+    parts.next() == Some("3")
+        && parts
+            .next()
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supported_version;
+
+    #[test]
+    fn requires_rsync_3_with_missing_args_support() {
+        assert!(!supported_version("3.0.9"));
+        assert!(supported_version("3.1.0"));
+        assert!(supported_version("3.4.1"));
+    }
 }
