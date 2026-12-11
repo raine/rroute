@@ -427,6 +427,42 @@ fn routed_wake_only_reprobes_a_confirmed_connection_failure() {
 }
 
 #[test]
+fn worker_rejects_state_inside_mirror_root_before_recording_activity() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("remote");
+    let state = root.join("session-state");
+    let output = fixture
+        .command()
+        .env("RROUTE_STATE", &state)
+        .env("RROUTE", "1")
+        .args(["--", "echo", "dispatched"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("RROUTE_STATE must be outside"));
+    assert!(!state.exists());
+
+    let alias = fixture.0.join("remote-alias");
+    symlink(&root, &alias).unwrap();
+    let state = alias.join("transfer-state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("canary"), "keep").unwrap();
+    let output = fixture
+        .router()
+        .env("RROUTE_STATE", &state)
+        .arg("_transfer")
+        .arg(root.join("checkout"))
+        .args(["token", "upload", "--server", ".", "."])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("RROUTE_STATE must be outside"));
+    assert_eq!(fs::read(state.join("canary")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
 fn machine_status_distinguishes_unreachable_from_probe_errors() {
     let fixture = Fixture::new();
     for (index, (mode, worker, code, message)) in [

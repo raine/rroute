@@ -102,16 +102,14 @@ pub fn remember_wake(host: &OsStr, data: &[u8]) {
 fn worker_query(args: &[OsString]) -> io::Result<()> {
     match args {
         [arg] if arg == "status" => {
-            check_worker_config()?;
+            checked_worker_state()?;
             io::stdout().write_all(protocol::HELLO)
         }
         [arg] if arg == "probe" => {
-            check_worker_config()?;
-            let state = state_path()?;
-            let _activity = activity()?;
+            let activity = activity()?;
             let mut out = io::stdout().lock();
             out.write_all(protocol::HELLO)?;
-            if let Some(info) = wake::worker_info(&state) {
+            if let Some(info) = wake::worker_info(&activity.state) {
                 writeln!(out, "{info}")?;
             }
             Ok(())
@@ -124,7 +122,7 @@ fn worker_query(args: &[OsString]) -> io::Result<()> {
     }
 }
 
-fn check_worker_config() -> io::Result<()> {
+fn checked_worker_state() -> io::Result<PathBuf> {
     let config = Config::load()?;
     let root = config.mirror_root()?;
     let state = resolve_directory(&state_path()?)?;
@@ -138,7 +136,7 @@ fn check_worker_config() -> io::Result<()> {
     if let Some(slots) = setting("RROUTE_SLOTS").or(config.slots) {
         slot_count(&slots)?;
     }
-    Ok(())
+    Ok(state)
 }
 
 pub fn state_path() -> io::Result<PathBuf> {
@@ -367,7 +365,7 @@ pub fn slot_count(value: &OsStr) -> io::Result<u64> {
 }
 
 pub fn activity() -> io::Result<Activity> {
-    let state = state_path()?;
+    let state = checked_worker_state()?;
     make_state(&state)?;
     let local = lock_file(&state.join("activity.lock"))?;
     local.lock_shared()?;
