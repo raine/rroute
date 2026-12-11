@@ -2,6 +2,7 @@ import fcntl
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from unittest.mock import patch
 loader = SourceFileLoader("idle", "scripts/rroute-idle")
 idle = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(idle)
+command_output = idle.output
 
 
 class IdlePolicy(unittest.TestCase):
@@ -30,6 +32,8 @@ class IdlePolicy(unittest.TestCase):
         self.addCleanup(patches.stop)
         self.calls = []
         def capture(*args, **kwargs):
+            if args == ("systemctl", "--version"):
+                return "systemd 262\n"
             self.calls.append(args)
             return "b false" if args[0] == "busctl" else ""
         self.stub("output", capture)
@@ -107,8 +111,20 @@ class IdlePolicy(unittest.TestCase):
             self.record.write_text("0\n")
             contact.return_value = 140
             check()
-            self.assertEqual(self.calls[0], ("systemctl", "--check-inhibitors=yes", "suspend"))
+            self.assertEqual(self.calls[0], (
+                "busctl", "--allow-interactive-authorization=no", "call",
+                "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "SuspendWithFlags", "t", "1",
+            ))
             self.assertEqual(self.calls[1][-1], "PreparingForSleep")
+
+    def test_suspend_error_preserves_command_diagnostics(self):
+        error = subprocess.CalledProcessError(
+            1, ["busctl", "SuspendWithFlags"], stderr="Operation denied due to active block inhibitor\n",
+        )
+        with patch.object(idle, "command", side_effect=error), patch.object(idle, "output", command_output):
+            with self.assertRaisesRegex(OSError, "Operation denied due to active block inhibitor"):
+                idle.login_manager("call", "SuspendWithFlags", "t", "1")
 
     def test_user_contact_rejects_symlink_and_fifo(self):
         import os

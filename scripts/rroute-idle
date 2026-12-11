@@ -23,6 +23,10 @@ UNITS = Path("/etc/systemd/system")
 NAME = "rroute-idle"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+LOGIN_MANAGER = (
+    "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+)
+SD_LOGIND_ROOT_CHECK_INHIBITORS = "1"
 SERVICE = f"""[Unit]
 Description=Suspend the machine when rroute and local users are idle
 
@@ -61,7 +65,15 @@ def command(tool, *args, **kwargs):
 
 
 def output(tool, *args, **kwargs):
-    return command(tool, *args, check=True, **kwargs).stdout
+    try:
+        return command(tool, *args, check=True, **kwargs).stdout
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        raise OSError(f"{error}: {detail}" if detail else str(error)) from error
+
+
+def login_manager(verb, *args):
+    return output("busctl", "--allow-interactive-authorization=no", verb, *LOGIN_MANAGER, *args)
 
 
 def replace(path, text):
@@ -96,6 +108,9 @@ def install(user, state, minutes):
         (RUNTIME / "wake-v1").unlink(missing_ok=True)
         (RUNTIME / "mark").unlink(missing_ok=True)
         return
+    version = output("systemctl", "--version").splitlines()[0].split()[1]
+    if int(version) < 257:
+        raise ValueError("the idle service requires systemd 257 or newer")
     CONFIG.mkdir(mode=0o755, exist_ok=True)
     lock = CONFIG / "idle.lock"
     lock.touch(mode=0o400, exist_ok=True)
@@ -146,10 +161,7 @@ def recent_contact(uid, state, now):
 
 
 def inhibited():
-    data = json.loads(output(
-        "busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager", "ListInhibitors", "--json=short",
-    ))
+    data = json.loads(login_manager("call", "ListInhibitors", "--json=short"))
     return any(mode in {"block", "block-weak"} and {"sleep", "idle"}.intersection(what.split(":"))
                for what, _, _, mode, _, _ in data["data"][0])
 
@@ -215,6 +227,7 @@ def check(uid, minutes, state):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             replace(mark, f"{now}\n")
+            print("rroute-idle: active worker session; staying up", flush=True)
             return
         if not mark.exists() or inhibited():
             replace(mark, f"{now}\n")
@@ -228,13 +241,12 @@ def check(uid, minutes, state):
         print(f"rroute-idle: idle for {(now - since) // 60} minutes; suspending", flush=True)
         replace(mark, f"{now}\n")
         try:
-            output("systemctl", "--check-inhibitors=yes", "suspend")
+            # logind enforces inhibitors for root. The idle policy accounts for
+            # seat and TTY activity while allowing headless SSH sessions.
+            login_manager("call", "SuspendWithFlags", "t", SD_LOGIND_ROOT_CHECK_INHIBITORS)
             # logind accepts suspend asynchronously. Keep the worker gate
             # closed through preparation until logind reports the resume.
-            while output(
-                "busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
-                "org.freedesktop.login1.Manager", "PreparingForSleep",
-            ).strip() == "b true":
+            while login_manager("get-property", "PreparingForSleep").strip() == "b true":
                 time.sleep(0.1)
         finally:
             replace(mark, f"{int(time.monotonic())}\n")

@@ -79,7 +79,7 @@ stored values. Use the same values for all invocations on the machine.
 Routed commands search the shim directory first, then the supplied tool
 directories. Repositories provision their own pinned toolchains and tools.
 
-On Linux with systemd and Python 3.9 or newer, an administrator can opt in to
+On Linux with systemd 257 and Python 3.9 or newer, an administrator can opt in to
 idle suspend. From a trusted copy on the worker, install the versioned
 helper before using it. Replace the worker account and canonical state path
 with the values used by noninteractive SSH.
