@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import shlex
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+
+root = Path(os.environ["FIXTURE_ROOT"])
+mode = os.environ.get("FAKE_SSH", "")
+start = next(i for i, arg in enumerate(sys.argv) if arg.startswith("exec "))
+command = shlex.split(sys.argv[start])[1:] + sys.argv[start + 1 :]
+incoming = sys.stdin.buffer
+outgoing = sys.stdout.buffer
+
+
+def mirror(path):
+    return root / "remote" / Path(os.fsdecode(path)).relative_to(root / "local")
+
+
+if command[1] == "_transfer":
+    command[2] = str(mirror(command[2]))
+    if command[4] == "pull" and mode == "hold-pull":
+        (root / "pull-started").touch()
+        deadline = time.monotonic() + 10
+        while not (root / "pull-finish").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    os.execvp(command[0], command)
+
+with (root / "ssh.log").open("a") as log:
+    log.write("ssh\n")
+if mode == "offline":
+    sys.exit(255)
+if mode == "incompatible":
+    outgoing.write(b"RROUTE\x00\x01")
+    sys.exit(0)
+if mode == "nonblocking":
+    os.set_blocking(2, False)
+
+worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def frames(source):
+    while header := source.read(5):
+        tag, size = struct.unpack(">BI", header)
+        yield tag, source.read(size)
+
+
+def send(target, tag, body):
+    target.write(struct.pack(">BI", tag, len(body)) + body)
+    target.flush()
+
+
+def control():
+    try:
+        for tag, body in frames(incoming):
+            if tag == 1:
+                path, repo = body.split(b"\0")[:-1]
+                body = os.fsencode(mirror(path)) + b"\0" + repo + b"\0"
+            if tag == 11 and body:
+                parts = [
+                    os.fsencode(mirror(path))
+                    for path in body.split(b"\0")[:-1]
+                    if Path(os.fsdecode(path)).is_relative_to(root / "local")
+                ]
+                body = b"\0".join(parts) + b"\0"
+            send(worker.stdin, tag, body)
+    except BrokenPipeError:
+        pass
+    finally:
+        worker.stdin.close()
+
+
+threading.Thread(target=control, daemon=True).start()
+outgoing.write(worker.stdout.read(8))
+outgoing.flush()
+for tag, body in frames(worker.stdout):
+    if (tag == 6 and mode == "disconnect") or (tag == 4 and mode == "drop"):
+        os._exit(255)
+    send(outgoing, tag, body)
+    if tag == 6 and mode == "after-completion":
+        os._exit(255)
+sys.exit(worker.wait())

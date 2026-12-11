@@ -1,5 +1,7 @@
+mod mirror;
 mod protocol;
 mod remote;
+mod sync;
 mod worker;
 
 use std::env;
@@ -17,8 +19,17 @@ fn main() -> ExitCode {
             RROUTE=auto (default) falls back locally before dispatch.\n\
             RROUTE=0 runs locally. RROUTE=1 requires remote execution.\n\
             RROUTE_HOST selects an SSH destination.\n\
-            RROUTE_MIRROR selects an absolute, pre-staged directory on the worker.\n\
             RROUTE_WORKER selects the worker executable (default: rroute).\n\n\
+            The worker uses RROUTE_ROOT for the managed checkout hierarchy,\n\
+            RROUTE_STATE for shared lock and ownership records (default: ~/.cache/rroute),\n\
+            and RROUTE_SLOTS for the job limit (default: 2). RROUTE_CHECKOUT_WAIT\n\
+            and RROUTE_SLOT_WAIT set the worker wait limits in seconds (300 and 20).\n\
+            Use the same state directory and slot count for all workers on a host.\n\
+            RROUTE_MBX selects the mirror cleanup executable (default: mbx).\n\n\
+            Checkout sync requires Git and rsync 3 on both hosts.\n\
+            --exclude PATH leaves a checkout-relative path out of sync.\n\
+            --pull-check-logs copies target/check-logs/ after remote completion.\n\
+            --replay-local allows automatic local replay if remote completion is lost.\n\n\
             Remote commands receive EOF on stdin. A remote signal exits with\n\
             128 plus its signal number. Commands see RROUTE_SIDE=local\n\
             or RROUTE_SIDE=remote. Nested invocations run in place.",
@@ -28,6 +39,12 @@ fn main() -> ExitCode {
     }
     let result = if args == ["_worker"] {
         worker::serve()
+            .map(|()| 0)
+            .map_err(|error| error.to_string())
+    } else if let [subcommand, rest @ ..] = args.as_slice()
+        && subcommand == "_transfer"
+    {
+        worker::transfer(rest)
             .map(|()| 0)
             .map_err(|error| error.to_string())
     } else {
@@ -43,14 +60,38 @@ fn main() -> ExitCode {
 }
 
 fn route(args: &[OsString]) -> Result<u8, String> {
-    let (local_only, argv) = match args {
-        [exec, separator, argv @ ..] if exec == "exec" && separator == "--" => (false, argv),
-        [exec, flag, separator, argv @ ..]
-            if exec == "exec" && flag == "--local-only" && separator == "--" =>
-        {
-            (true, argv)
-        }
-        _ => return Err(usage()),
+    let [exec, options @ ..] = args else {
+        return Err(usage());
+    };
+    if exec != "exec" {
+        return Err(usage());
+    }
+    let mut options = options;
+    let mut local_only = false;
+    let mut replay = false;
+    let mut pull = false;
+    let mut excludes = Vec::new();
+    let argv = loop {
+        options = match options {
+            [separator, argv @ ..] if separator == "--" => break argv,
+            [flag, rest @ ..] if flag == "--local-only" => {
+                local_only = true;
+                rest
+            }
+            [flag, rest @ ..] if flag == "--replay-local" => {
+                replay = true;
+                rest
+            }
+            [flag, rest @ ..] if flag == "--pull-check-logs" => {
+                pull = true;
+                rest
+            }
+            [flag, path, rest @ ..] if flag == "--exclude" && valid_exclude(path) => {
+                excludes.push(path.clone());
+                rest
+            }
+            _ => return Err(usage()),
+        };
     };
     if argv.first().is_none_or(|program| program.is_empty()) {
         return Err(usage());
@@ -88,34 +129,90 @@ fn route(args: &[OsString]) -> Result<u8, String> {
         }
         return direct(argv, "local");
     };
-    let request = match protocol::encode_args(argv) {
-        Ok(request) => request,
-        Err(error) if forced_remote => return Err(error.to_string()),
-        Err(error) => {
-            eprintln!("rroute: {error}; running locally");
-            return direct(argv, "local");
-        }
-    };
-    let mirror = setting("RROUTE_MIRROR");
-    let session = match mirror {
-        Some(mirror) => remote::Session::acquire(&host, &mirror),
-        None => Err("remote execution requires RROUTE_MIRROR".into()),
-    };
-    match session {
-        Ok(mut session) => {
-            let result = session.run(&request);
-            session.release(result)
-        }
-        Err(error) if forced_remote => Err(error),
-        Err(error) => {
-            eprintln!("rroute: {error}; running locally");
+    match run_remote(&host, argv, &excludes, pull) {
+        Err(error)
+            if !forced_remote
+                && (matches!(error, remote::Failure::Prelaunch(_))
+                    || replay && matches!(error, remote::Failure::Unknown(_))) =>
+        {
+            eprintln!("rroute: {}; running locally", error.message());
             direct(argv, "local")
         }
+        result => result.map_err(remote::Failure::message),
     }
 }
 
+fn run_remote(
+    host: &std::ffi::OsStr,
+    argv: &[OsString],
+    excludes: &[OsString],
+    pull: bool,
+) -> Result<u8, remote::Failure> {
+    use remote::Failure::Prelaunch;
+    let host = ssh_host(host).ok_or_else(|| Prelaunch("invalid SSH destination".into()))?;
+    let checkout = sync::Checkout::discover().map_err(|error| Prelaunch(error.to_string()))?;
+    let mut command = vec![checkout.cwd.clone()];
+    command.extend_from_slice(argv);
+    let request = protocol::encode_args(&command).map_err(|error| Prelaunch(error.to_string()))?;
+    let acquire = checkout
+        .acquire_request()
+        .map_err(|error| Prelaunch(error.to_string()))?;
+    let mut session = remote::Session::acquire(&host, acquire).map_err(Prelaunch)?;
+    let result = match session.inventory(&checkout.inventory()).and_then(|()| {
+        checkout
+            .upload(&host, &session.token, excludes)
+            .map_err(|error| Prelaunch(format!("cannot upload checkout: {error}")))
+    }) {
+        Ok(()) => session.run(&request),
+        Err(error) => Err(error),
+    };
+    if result.is_ok()
+        && pull
+        && let Err(error) = checkout.pull_logs(&host, &session.token)
+    {
+        eprintln!("rroute: cannot pull check logs: {error}");
+    }
+    session.release(result)
+}
+
+fn ssh_host(host: &std::ffi::OsStr) -> Option<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let host = host.as_bytes();
+    if host.starts_with(b"-") || host.contains(&b'/') || host.iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let (user, address) = host.split_at(
+        host.iter()
+            .rposition(|&byte| byte == b'@')
+            .map_or(0, |i| i + 1),
+    );
+    let address = address
+        .strip_prefix(b"[")
+        .and_then(|value| value.strip_suffix(b"]"))
+        .unwrap_or(address);
+    if address.is_empty() || address.contains(&b'[') || address.contains(&b']') {
+        return None;
+    }
+    if address.contains(&b':') {
+        let address = std::str::from_utf8(address).ok()?;
+        let ip = address.split_once('%').map_or(address, |(ip, _)| ip);
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+    }
+    Some(OsString::from_vec([user, address].concat()))
+}
+
+fn valid_exclude(path: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_bytes();
+    bytes
+        .strip_prefix(b"/")
+        .unwrap_or(bytes)
+        .split(|&byte| byte == b'/')
+        .all(|component| !matches!(component, b"" | b"." | b".."))
+}
+
 fn usage() -> String {
-    "usage: rroute exec [--local-only] -- COMMAND [ARG]...".into()
+    "usage: rroute exec [--local-only] [--replay-local] [--exclude PATH] [--pull-check-logs] -- COMMAND [ARG]...".into()
 }
 
 fn setting(name: &str) -> Option<OsString> {

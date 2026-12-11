@@ -1,7 +1,9 @@
-use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{env, fs};
 
 struct Fixture(PathBuf);
 
@@ -10,66 +12,49 @@ impl Fixture {
         let output = Command::new("mktemp").arg("-d").output().unwrap();
         assert!(output.status.success());
         let root = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
-        let fixture = Self(root);
-        for dir in ["caller", "mirror", "bin"] {
-            fs::create_dir(fixture.0.join(dir)).unwrap();
+        let fixture = Self(root.canonicalize().unwrap());
+        for dir in ["local/checkout", "remote", "bin"] {
+            fs::create_dir_all(fixture.0.join(dir)).unwrap();
         }
+        fixture.git(&["init", "-q"]);
         symlink(env!("CARGO_BIN_EXE_rroute"), fixture.0.join("bin/rroute")).unwrap();
         let ssh = fixture.0.join("bin/ssh");
-        fs::write(
-            &ssh,
-            r#"#!/bin/sh
-printf 'ssh\n' >> "$SSH_LOG"
-for command do :; done
-case "$FAKE_SSH" in
-    offline) exit 255 ;;
-    incompatible) printf 'RROUTE\000\002'; exit 0 ;;
-    nonblocking)
-        exec python3 -c '
-import os, sys
-os.set_blocking(2, False)
-os.execl("/bin/sh", "sh", "-c", sys.argv[1])
-' "$command"
-        ;;
-    disconnect|after-completion)
-        exec python3 -c '
-import os, struct, subprocess, sys
-
-with subprocess.Popen(["/bin/sh", "-c", sys.argv[1]], stdout=subprocess.PIPE) as worker:
-    wire = sys.stdout.buffer
-    wire.write(worker.stdout.read(8))
-    wire.flush()
-    while header := worker.stdout.read(5):
-        tag, size = struct.unpack(">BI", header)
-        payload = worker.stdout.read(size)
-        if tag != 6 or os.environ["FAKE_SSH"] == "after-completion":
-            wire.write(header + payload)
-            wire.flush()
-        if tag == 6:
-            worker.kill()
-            sys.exit(255)
-' "$command"
-        ;;
-    *) exec /bin/sh -c "$command" ;;
-esac
-"#,
-        )
-        .unwrap();
+        fs::write(&ssh, include_str!("fixtures/ssh.py")).unwrap();
         fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
         fixture
+    }
+
+    fn git(&self, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .current_dir(self.0.join("local/checkout"))
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rroute"));
         command
-            .current_dir(self.0.join("caller"))
+            .current_dir(self.0.join("local/checkout"))
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
+                format!(
+                    "{}:{}",
+                    self.0.join("bin").display(),
+                    env::var("PATH").unwrap()
+                ),
             )
-            .env("SSH_LOG", self.0.join("ssh.log"))
+            .env("FIXTURE_ROOT", &self.0)
             .env("RROUTE_HOST", "fixture")
-            .env("RROUTE_MIRROR", self.0.join("mirror"))
+            .env("RROUTE_ROOT", self.0.join("remote"))
+            .env("RROUTE_STATE", self.0.join("state"))
+            .env("RROUTE_SLOTS", "2")
+            .env_remove("RROUTE_CHECKOUT_WAIT")
+            .env_remove("RROUTE_SLOT_WAIT")
+            .env_remove("RROUTE_MBX")
             .env_remove("RROUTE_WORKER")
             .env_remove("RROUTE")
             .env_remove("RROUTE_SIDE")
@@ -111,7 +96,7 @@ fn remote_completion_preserves_exit_codes_streams_and_arguments() {
             .command()
             .args([
                 "--", "sh", "-c",
-                "printf 'run\n' >> runs; printf '<%s>\n' \"$2\" \"$3\"; printf '%s' \"$RROUTE_SIDE\" >&2; exit \"$1\"",
+                "mkdir -p target; printf 'run\n' >> target/runs; printf '<%s>\n' \"$2\" \"$3\"; printf '%s' \"$RROUTE_SIDE\" >&2; exit \"$1\"",
                 "fixture", &code.to_string(), "a b; '*' $(no)", "",
             ])
             .output()
@@ -122,10 +107,10 @@ fn remote_completion_preserves_exit_codes_streams_and_arguments() {
     }
     assert_eq!(fixture.ssh_calls(), 4);
     assert_eq!(
-        fs::read(fixture.0.join("mirror/runs")).unwrap(),
+        fs::read(fixture.0.join("remote/checkout/target/runs")).unwrap(),
         b"run\nrun\nrun\nrun\n"
     );
-    assert!(!fixture.0.join("caller/runs").exists());
+    assert!(!fixture.0.join("local/checkout/target/runs").exists());
 }
 
 #[test]
@@ -144,7 +129,10 @@ fn unavailable_workers_fall_back_in_the_callers_directory() {
             .output()
             .unwrap();
         assert_status(&output, 3);
-        assert_eq!(fs::read(fixture.0.join("caller/here")).unwrap(), b"local");
+        assert_eq!(
+            fs::read(fixture.0.join("local/checkout/here")).unwrap(),
+            b"local"
+        );
         assert_eq!(fixture.ssh_calls(), 1);
     }
 }
@@ -162,7 +150,7 @@ fn forced_remote_requires_an_available_worker() {
             .unwrap();
         assert_status(&output, 125);
         assert!(!output.stderr.is_empty());
-        assert!(!fixture.0.join("caller/here").exists());
+        assert!(!fixture.0.join("local/checkout/here").exists());
         assert_eq!(fixture.ssh_calls(), 1);
     }
 }
@@ -177,7 +165,7 @@ fn no_host_runs_locally_unless_remote_is_forced() {
         .output()
         .unwrap();
     assert_status(&local, 0);
-    assert!(fixture.0.join("caller/here").exists());
+    assert!(fixture.0.join("local/checkout/here").exists());
     let remote = fixture
         .command()
         .env_remove("RROUTE_HOST")
@@ -221,8 +209,8 @@ fn forced_local_and_local_only_bypass_ssh() {
 #[test]
 fn nested_exec_keeps_its_side_and_working_directory() {
     for (mode, nested_mode, side, dir, calls) in [
-        ("0", "1", b"local".as_slice(), "caller", 0),
-        ("1", "0", b"remote".as_slice(), "mirror", 1),
+        ("0", "1", b"local".as_slice(), "local/checkout", 0),
+        ("1", "0", b"remote".as_slice(), "remote/checkout", 1),
     ] {
         let fixture = Fixture::new();
         let output = fixture
@@ -258,8 +246,8 @@ fn loss_of_completion_does_not_replay_a_dispatched_command() {
         .unwrap();
     assert_status(&output, 125);
     assert!(String::from_utf8_lossy(&output.stderr).contains("outcome unknown"));
-    assert!(fixture.0.join("mirror/ran").exists());
-    assert!(!fixture.0.join("caller/ran").exists());
+    assert!(fixture.0.join("remote/checkout/ran").exists());
+    assert!(!fixture.0.join("local/checkout/ran").exists());
 }
 
 #[test]
@@ -272,8 +260,8 @@ fn a_received_completion_survives_ssh_failure() {
         .output()
         .unwrap();
     assert_status(&output, 76);
-    assert!(fixture.0.join("mirror/ran").exists());
-    assert!(!fixture.0.join("caller/ran").exists());
+    assert!(fixture.0.join("remote/checkout/ran").exists());
+    assert!(!fixture.0.join("local/checkout/ran").exists());
 }
 
 #[test]
@@ -291,8 +279,10 @@ fn ssh_stderr_flags_do_not_affect_forwarding_child_streams() {
         .output()
         .unwrap();
     assert_status(&output, 0);
-    assert_eq!(output.stdout, vec![b'o'; 512 * 1024]);
-    assert_eq!(output.stderr, vec![b'e'; 512 * 1024]);
+    assert_eq!(output.stdout.len(), 512 * 1024);
+    assert_eq!(output.stderr.len(), 512 * 1024);
+    assert!(output.stdout.iter().all(|&byte| byte == b'o'));
+    assert!(output.stderr.iter().all(|&byte| byte == b'e'));
 }
 
 #[test]
@@ -300,6 +290,7 @@ fn worker_errors_are_distinct_from_child_completions() {
     let fixture = Fixture::new();
     let output = fixture
         .command()
+        .env("RROUTE", "1")
         .arg("--")
         .arg(fixture.0.join("no-such-command"))
         .output()
@@ -311,15 +302,367 @@ fn worker_errors_are_distinct_from_child_completions() {
 #[test]
 fn a_busy_mirror_falls_back_before_dispatch() {
     let fixture = Fixture::new();
-    let lease = fs::File::open(fixture.0.join("mirror")).unwrap();
+    assert_status(&fixture.command().args(["--", "true"]).output().unwrap(), 0);
+    let path = fs::read_dir(fixture.0.join("state/leases"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lease = fs::File::open(path).unwrap();
     lease.try_lock().unwrap();
     let output = fixture
         .command()
+        .env("RROUTE_CHECKOUT_WAIT", "0")
         .args(["--", "touch", "ran"])
         .output()
         .unwrap();
     assert_status(&output, 0);
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot lease mirror"));
-    assert!(!fixture.0.join("mirror/ran").exists());
-    assert!(fixture.0.join("caller/ran").exists());
+    assert!(!fixture.0.join("remote/checkout/ran").exists());
+    assert!(fixture.0.join("local/checkout/ran").exists());
+}
+
+#[test]
+fn sync_updates_the_working_tree_and_pulls_failed_check_logs() {
+    let fixture = Fixture::new();
+    let checkout = fixture.0.join("local/checkout");
+    let mirror = fixture.0.join("remote/checkout");
+    for path in ["nested", "history", "target", "obsolete"] {
+        fs::create_dir(checkout.join(path)).unwrap();
+    }
+    for (path, data) in [
+        ("nested/.gitignore", "*.tmp\n!keep.tmp\n"),
+        ("nested/keep.tmp", "keep"),
+        ("nested/ignored.tmp", "ignored"),
+        ("nested/tracked.tmp", "tracked"),
+        ("nested/a[?]*\\b\nc", "literal"),
+        ("obsolete/file", "delete"),
+        ("history/private", "history"),
+        ("target/local", "build"),
+        ("edit", "old"),
+        (".rroute-owner", "untrusted marker"),
+    ] {
+        fs::write(checkout.join(path), data).unwrap();
+    }
+    fixture.git(&["add", "-f", "nested/tracked.tmp", "obsolete/file", "edit"]);
+    let run = || {
+        fixture
+            .command()
+            .env("RROUTE", "1")
+            .args([
+                "--exclude",
+                "/history",
+                "--pull-check-logs",
+                "--",
+                "sh",
+                "-c",
+                "mkdir -p target/check-logs; cat edit > target/check-logs/failure; exit 42",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert_status(&run(), 42);
+    assert!(mirror.join("obsolete/file").exists());
+    let owner = fs::read(mirror.join(".rroute-owner")).unwrap();
+    assert_ne!(owner, b"untrusted marker");
+    fs::create_dir(mirror.join("history")).unwrap();
+    fs::write(mirror.join("history/remote"), "keep").unwrap();
+    fs::remove_dir_all(checkout.join("obsolete")).unwrap();
+    fs::write(checkout.join("edit"), "new").unwrap();
+    assert_status(&run(), 42);
+    assert_eq!(
+        fs::read(checkout.join("target/check-logs/failure")).unwrap(),
+        b"new"
+    );
+    for path in [
+        "nested/tracked.tmp",
+        "nested/keep.tmp",
+        "nested/a[?]*\\b\nc",
+    ] {
+        assert!(mirror.join(path).exists(), "{path:?}");
+    }
+    for path in [
+        "obsolete",
+        "nested/ignored.tmp",
+        "history/private",
+        "target/local",
+        ".git",
+    ] {
+        assert!(!mirror.join(path).exists(), "{path:?}");
+    }
+    assert_eq!(fs::read(mirror.join(".rroute-owner")).unwrap(), owner);
+    assert_eq!(fs::read(mirror.join("history/remote")).unwrap(), b"keep");
+}
+
+#[test]
+fn refuses_to_upload_into_an_unowned_directory() {
+    let fixture = Fixture::new();
+    let mirror = fixture.0.join("remote/checkout");
+    fs::create_dir(&mirror).unwrap();
+    fs::write(mirror.join("keep"), "original data").unwrap();
+    let output = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unowned mirror"));
+    assert_eq!(fs::read(mirror.join("keep")).unwrap(), b"original data");
+}
+
+#[test]
+fn renamed_mirror_stays_leased_until_the_command_finishes() {
+    let fixture = Fixture::new();
+    let renamed = fixture.0.join("remote/renamed");
+    let mut job = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args([
+            "--",
+            "sh",
+            "-ec",
+            "mv ../checkout ../renamed; for i in 1 2 3 4 5 6 7 8 9 10; do
+               test ! -f finish || exit 0; sleep 0.3
+             done; exit 1",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !renamed.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(renamed.exists());
+    let busy = fixture
+        .command()
+        .env("RROUTE", "1")
+        .env("RROUTE_CHECKOUT_WAIT", "0")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    fs::write(renamed.join("finish"), "").unwrap();
+    assert!(job.wait().unwrap().success());
+    assert_status(&busy, 125);
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("cannot lease mirror"));
+    assert!(!fixture.0.join("remote/checkout").exists());
+    assert_status(
+        &fixture
+            .command()
+            .env("RROUTE", "1")
+            .args(["--", "true"])
+            .output()
+            .unwrap(),
+        0,
+    );
+}
+
+#[test]
+fn pull_refuses_a_redirected_log_directory_and_preserves_completion() {
+    let fixture = Fixture::new();
+    let outside = fixture.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("sentinel"), "").unwrap();
+    let result = fixture
+        .command()
+        .env("RROUTE", "1")
+        .args([
+            "--pull-check-logs",
+            "--",
+            "sh",
+            "-ec",
+            "mkdir -p target; ln -s \"$1\" target/check-logs; exit 42",
+            "fixture",
+        ])
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert_status(&result, 42);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("check-logs must be a real directory")
+    );
+    assert!(
+        !fixture
+            .0
+            .join("local/checkout/target/check-logs/sentinel")
+            .exists()
+    );
+}
+
+#[test]
+fn runs_in_an_empty_unignored_subdirectory() {
+    let fixture = Fixture::new();
+    let caller = fixture.0.join("local/checkout/empty");
+    fs::create_dir(&caller).unwrap();
+    let result = fixture
+        .command()
+        .env("RROUTE", "1")
+        .current_dir(caller)
+        .args(["--", "pwd"])
+        .output()
+        .unwrap();
+    assert_status(&result, 0);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        fixture.0.join("remote/checkout/empty").to_str().unwrap()
+    );
+}
+
+#[test]
+fn slots_are_shared_by_worktrees_and_gc_skips_active_mirrors() {
+    let fixture = Fixture::new();
+    fixture.git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "initial",
+        "--allow-empty",
+    ]);
+    fixture.git(&["worktree", "add", "-qd", "../other"]);
+    let other = fixture.0.join("local/other");
+    let other_mirror = fixture.0.join("remote/other");
+    let command = || {
+        let mut command = fixture.command();
+        command
+            .env("RROUTE", "1")
+            .env("RROUTE_SLOTS", "1")
+            .env("RROUTE_SLOT_WAIT", "0");
+        command
+    };
+    let mut job = command()
+        .current_dir(&other)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "mkdir -p target; touch target/started; for i in 1 2 3 4 5 6 7 8 9 10; do
+           test ! -f target/finish || exit 0; sleep 0.5
+         done; exit 1",
+        ])
+        .spawn()
+        .unwrap();
+    let started = other_mirror.join("target/started");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.exists());
+    fixture.git(&["worktree", "remove", other.to_str().unwrap()]);
+    let mbx = fixture.0.join("bin/mbx");
+    fs::write(&mbx, "#!/bin/sh\ntest \"$1\" = clean && test -f \"$2/target/started\" && touch \"$FIXTURE_ROOT/cleaned\"\n").unwrap();
+    fs::set_permissions(&mbx, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        command()
+            .env("RROUTE_MBX", &mbx)
+            .args(["--", "true"])
+            .output()
+            .unwrap()
+    };
+    let full = run();
+    assert_status(&full, 125);
+    assert!(String::from_utf8_lossy(&full.stderr).contains("no free command slot"));
+    assert!(other_mirror.exists());
+    assert!(!fixture.0.join("cleaned").exists());
+    fs::write(other_mirror.join("target/finish"), "").unwrap();
+    assert!(job.wait().unwrap().success());
+    let git = fixture.0.join("bin/git");
+    fs::write(
+        &git,
+        "#!/bin/sh\nif [ \"$1\" = worktree ]; then exit 1; fi\nPATH=${PATH#*:} exec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_status(&run(), 0);
+    assert!(other_mirror.exists());
+    assert!(!fixture.0.join("cleaned").exists());
+    fs::remove_file(git).unwrap();
+    let marker = other_mirror.join(".rroute-owner");
+    let owner = fs::read(&marker).unwrap();
+    fs::write(&marker, "wrong owner").unwrap();
+    assert_status(&run(), 0);
+    assert!(other_mirror.exists());
+    assert!(!fixture.0.join("cleaned").exists());
+    fs::write(&marker, owner).unwrap();
+    assert_status(&run(), 0);
+    assert!(fixture.0.join("cleaned").exists());
+    assert!(!other_mirror.exists());
+}
+
+#[test]
+fn mirror_stays_leased_until_pull_finishes() {
+    let fixture = Fixture::new();
+    let job = fixture
+        .command()
+        .env("RROUTE", "1")
+        .env("FAKE_SSH", "hold-pull")
+        .args([
+            "--pull-check-logs",
+            "--",
+            "sh",
+            "-ec",
+            "mkdir -p target/check-logs; echo done > target/check-logs/output",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !fixture.0.join("pull-started").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fixture.0.join("pull-started").exists());
+    let busy = fixture
+        .command()
+        .env("RROUTE", "1")
+        .env("RROUTE_CHECKOUT_WAIT", "0")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_status(&busy, 125);
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("cannot lease mirror"));
+    fs::write(fixture.0.join("pull-finish"), "").unwrap();
+    assert_status(&job.wait_with_output().unwrap(), 0);
+    assert_eq!(
+        fs::read(fixture.0.join("local/checkout/target/check-logs/output")).unwrap(),
+        b"done\n"
+    );
+}
+
+#[test]
+fn disconnect_cleans_up_the_group_and_replay_requires_automatic_opt_in() {
+    for (mode, replay, expected) in [("auto", false, 125), ("auto", true, 0), ("1", true, 125)] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command();
+        if replay {
+            command.arg("--replay-local");
+        }
+        let output = command
+            .env("RROUTE", mode)
+            .env("FAKE_SSH", "drop")
+            .args([
+                "--",
+                "sh",
+                "-c",
+                "if test \"$RROUTE_SIDE\" = local; then touch replayed; exit; fi
+                 mkdir -p target; (trap '' TERM; sleep 2; touch target/escaped) &
+                 echo launched; wait",
+            ])
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outcome unknown"));
+        assert_eq!(
+            fixture.0.join("local/checkout/replayed").exists(),
+            expected == 0
+        );
+        let next = fixture
+            .command()
+            .env("RROUTE", "1")
+            .env("RROUTE_SLOTS", "1")
+            .args(["--", "sh", "-c", "sleep 2; test ! -e target/escaped"])
+            .output()
+            .unwrap();
+        assert_status(&next, 0);
+    }
 }

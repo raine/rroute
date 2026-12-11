@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-pub const HELLO: &[u8] = b"RROUTE\0\x01";
+pub const HELLO: &[u8] = b"RROUTE\0\x02";
 const MAX_FRAME: usize = 1024 * 1024;
 pub const ACQUIRE: u8 = 1;
 pub const READY: u8 = 2;
@@ -11,6 +11,14 @@ pub const STDOUT: u8 = 4;
 pub const STDERR: u8 = 5;
 pub const COMPLETE: u8 = 6;
 pub const ERROR: u8 = 7;
+pub const HEARTBEAT: u8 = 8;
+pub const PRELAUNCH: u8 = 9;
+pub const RELEASE: u8 = 10;
+pub const INVENTORY: u8 = 11;
+
+pub const CHECKOUT_WAIT: u64 = 300;
+pub const SLOT_WAIT: u64 = 20;
+pub const MAX_WAIT: u64 = 3600;
 
 pub fn send(mut output: impl Write, tag: u8, data: &[u8]) -> io::Result<()> {
     let mut header = [tag; 5];
