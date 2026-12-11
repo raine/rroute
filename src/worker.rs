@@ -100,9 +100,7 @@ fn session(control: &Control) -> io::Result<()> {
     }
     let result = (|| {
         let fields = protocol::decode_args(&data)?;
-        let [cwd, argv @ ..] = fields.as_slice() else {
-            return Err(protocol::invalid("invalid command request"));
-        };
+        let (cwd, argv, env) = protocol::decode_run(&fields)?;
         if argv.first().is_none_or(|program| program.is_empty()) || Path::new(cwd).is_absolute() {
             return Err(protocol::invalid("invalid command request"));
         }
@@ -129,6 +127,7 @@ fn session(control: &Control) -> io::Result<()> {
         let mut command = crate::command(argv, "remote");
         config.apply(&mut command);
         let child = command
+            .envs(env)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -162,20 +161,23 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
     let activity = machine::activity()?;
     let config = machine::Config::load()?;
     let transfer = Store::open(&config)?.transfer(path, token)?;
-    let (sender, destination) = match mode.to_str() {
-        Some("upload") => (false, "."),
-        Some("pull") => (true, "target/check-logs/"),
+    let destination = rsync.last().and_then(|arg| arg.to_str());
+    let artifact = match (mode.to_str(), destination) {
+        (Some("upload"), Some(".")) => None,
+        (Some("pull"), Some(destination)) => Some(
+            crate::mirror::pull_path(destination)
+                .filter(|_| destination.ends_with('/'))
+                .ok_or_else(|| protocol::invalid("invalid artifact directory"))?,
+        ),
         _ => return Err(protocol::invalid("invalid transfer mode")),
     };
     if !rsync.first().is_some_and(|arg| arg == "--server")
-        || !rsync.last().is_some_and(|arg| arg == destination)
-        || rsync.get(1).is_some_and(|arg| arg == "--sender") != sender
+        || rsync.get(1).is_some_and(|arg| arg == "--sender") != artifact.is_some()
     {
         return Err(protocol::invalid("unexpected rsync server arguments"));
     }
-    let logs = if sender {
-        let logs = crate::mirror::check_logs(path)?;
-        match crate::mirror::open_log_dir(&logs) {
+    let directory = if let Some(relative) = artifact {
+        match crate::mirror::artifact_dir(path, relative, false) {
             Ok(directory) => Some(directory),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -186,11 +188,13 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
     let mut command = Command::new("rsync");
     config.apply(&mut command);
     activity.inherit(&mut command);
-    if logs.is_some() {
-        command.args(&rsync[..rsync.len() - 1]).arg("./");
-    } else {
-        command.args(rsync);
-    }
+    match (artifact, &directory) {
+        (Some(_), Some(_)) => command.args(&rsync[..rsync.len() - 1]).arg("./"),
+        (Some(relative), None) => command
+            .args(&rsync[..rsync.len() - 1])
+            .arg(format!("./{relative}/")),
+        (None, _) => command.args(rsync),
+    };
     command.current_dir(path);
     // Keep the transfer pinned even if rsync forks or the SSH session exits.
     unsafe {
@@ -198,8 +202,8 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
             if libc::fcntl(transfer.as_raw_fd(), libc::F_SETFD, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
-            if let Some(logs) = &logs
-                && libc::fchdir(logs.as_raw_fd()) == -1
+            if let Some(directory) = &directory
+                && libc::fchdir(directory.as_raw_fd()) == -1
             {
                 return Err(io::Error::last_os_error());
             }

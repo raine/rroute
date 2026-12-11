@@ -2,7 +2,6 @@ use crate::{mirror, protocol, remote};
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -151,15 +150,12 @@ impl Checkout {
         written
     }
 
-    pub fn pull_logs(&self, host: &OsStr, token: &OsStr) -> io::Result<()> {
-        let logs = mirror::check_logs(&self.root)?;
-        fs::create_dir_all(&logs)?;
-        let logs = mirror::open_log_dir(&logs)?;
+    pub fn pull(&self, host: &OsStr, token: &OsStr, path: &str) -> io::Result<()> {
+        let directory = mirror::artifact_dir(&self.root, path, true)?;
         let mut rsync = self.rsync(token, "pull");
-        // Use the directory we inspected, including when target is a cache link.
         unsafe {
             rsync.pre_exec(move || {
-                if libc::fchdir(logs.as_raw_fd()) == -1 {
+                if libc::fchdir(directory.as_raw_fd()) == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -167,8 +163,14 @@ impl Checkout {
         }
         transfer_status(
             rsync
-                .args(["--checksum", "--safe-links", "--ignore-missing-args", "--"])
-                .arg(destination(host, b"target/check-logs/"))
+                .args([
+                    "--checksum",
+                    "--safe-links",
+                    "--ignore-missing-args",
+                    "--exclude=.[gG][iI][tT]",
+                    "--",
+                ])
+                .arg(destination(host, format!("{path}/").as_bytes()))
                 .arg("./")
                 .stdin(Stdio::null())
                 .status()?,

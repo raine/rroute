@@ -1,0 +1,15 @@
+[routes.check]
+argv = ["python3", "consumer.py", "local"]
+remote_argv = ["python3", "consumer.py", "remote"]
+prepare = ["python3", "prepare.py"]
+cwd = "root"
+forward_env = ["RUST_LOG", "RUST_BACKTRACE", "NEXTEST_MISSING", "CHANGED"]
+forward_env_prefixes = ["NEXTEST_"]
+remote_env = { PARITY = "1" }
+pull = ["target/fixture-logs/"]
+
+[routes.nextest]
+argv = ["python3", "consumer.py", "nextest"]
+prepare = ["python3", "prepare.py"]
+cwd = "root-only"
+retry_exit_codes = [4, 132]

@@ -2,6 +2,7 @@ use crate::{machine, protocol, setting};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -328,36 +329,67 @@ fn install_mirror(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-pub fn check_logs(root: &Path) -> io::Result<PathBuf> {
-    // The target directory can be a symlink to a build cache. The artifact
-    // directory itself must be a real directory within that target.
-    let target = root.join("target");
-    let target = match target.canonicalize() {
-        Ok(path) => path,
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                && target
-                    .symlink_metadata()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-        {
-            target
-        }
-        Err(error) => return Err(error),
-    };
-    let logs = target.join("check-logs");
-    match logs.symlink_metadata() {
-        Ok(meta) if !meta.is_dir() => Err(protocol::invalid("check-logs must be a real directory")),
-        Ok(_) => Ok(logs),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(logs),
-        Err(error) => Err(error),
-    }
+pub fn pull_path(path: &str) -> Option<&str> {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.split('/')
+        .all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.starts_with('-')
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.eq_ignore_ascii_case(OWNER)
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+        .then_some(path)
 }
 
-pub fn open_log_dir(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+pub fn artifact_dir(root: &Path, relative: &str, create: bool) -> io::Result<File> {
+    let mut directory = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
+        .open(root)?;
+    for (index, part) in relative.split('/').enumerate() {
+        let name = CString::new(part).map_err(io::Error::other)?;
+        let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // Build output within target can live in an external cache.
+        if !(index == 0 && part == "target" && relative != "target") {
+            flags |= libc::O_NOFOLLOW;
+        }
+        let parent = directory.as_raw_fd();
+        let open = || {
+            let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+            if fd >= 0 {
+                Ok(unsafe { File::from_raw_fd(fd) })
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        let mut result = open();
+        if create
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o777) } == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            result = open();
+        }
+        directory = result.map_err(|error| {
+            if matches!(error.kind(), io::ErrorKind::NotADirectory)
+                || error.raw_os_error() == Some(libc::ELOOP)
+            {
+                protocol::invalid(&format!("{part} must be a real directory"))
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(directory)
 }
 
 fn regular_file(path: &Path) -> io::Result<File> {

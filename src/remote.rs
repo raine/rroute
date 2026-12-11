@@ -10,6 +10,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub enum Completion {
+    Exit(u8),
+    Signal(u8),
+}
+
 const SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 pub const RSYNC_SSH: &str = "ssh -T -e none -o BatchMode=yes -o ConnectTimeout=5 -o ClearAllForwardings=yes -o StdinNull=no -o SessionType=default -o ForkAfterAuthentication=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
@@ -203,7 +208,7 @@ impl Session {
         }
     }
 
-    pub fn run(&mut self, request: &[u8]) -> Result<u8, Failure> {
+    pub fn run(&mut self, request: &[u8]) -> Result<Completion, Failure> {
         // Once the Run write is attempted, replay could execute the command twice.
         send(&self.input, RUN, request).map_err(unknown)?;
         loop {
@@ -212,8 +217,8 @@ impl Session {
                 (STDERR, data) => forward(io::stderr().lock(), &data)?,
                 (COMPLETE, data) => {
                     let code = match data.as_slice() {
-                        [0, code] => *code,
-                        [1, signal @ 1..=127] => 128 + signal,
+                        [0, code] => Completion::Exit(*code),
+                        [1, signal @ 1..=127] => Completion::Signal(*signal),
                         _ => return Err(unknown("invalid completion frame")),
                     };
                     return Ok(code);
@@ -237,7 +242,7 @@ impl Session {
         }
     }
 
-    pub fn release(self, result: Result<u8, Failure>) -> Result<u8, Failure> {
+    pub fn release<T>(self, result: Result<T, Failure>) -> Result<T, Failure> {
         let Self { mut ssh, input, .. } = self;
         if result.is_ok() || matches!(result, Err(Failure::Prelaunch(_))) {
             let _ = send(&input, RELEASE, &[]);

@@ -57,7 +57,16 @@ if command[1] == "_machine":
         sys.exit(0)
     os.execvp(command[0], command)
 
-worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+# A separate login does not inherit the client's route fixture variables.
+worker_env = {
+    key: value for key, value in os.environ.items()
+    if key not in {"CHANGED", "RUST_LOG", "RUST_BACKTRACE", "UNSELECTED", "PARITY"}
+    and not key.startswith("NEXTEST_")
+}
+worker_env.update(CHANGED="worker", RUST_LOG="warn", NEXTEST_MISSING="worker")
+worker = subprocess.Popen(
+    command, env=worker_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+)
 
 
 def frames(source):

@@ -98,9 +98,206 @@ fn assert_status(output: &Output, code: i32) {
     );
 }
 
+fn route_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let checkout = fixture.0.join("local/checkout");
+    for directory in ["subdir", "target"] {
+        fs::create_dir(checkout.join(directory)).unwrap();
+    }
+    for (name, contents) in [
+        ("rroute.toml", include_str!("fixtures/routes.toml")),
+        ("consumer.py", include_str!("fixtures/route-consumer.py")),
+        (
+            "subdir/consumer.py",
+            include_str!("fixtures/route-consumer.py"),
+        ),
+        ("prepare.py", include_str!("fixtures/route-prepare.py")),
+    ] {
+        fs::write(checkout.join(name), contents).unwrap();
+    }
+    fixture
+}
+
+fn route_command(fixture: &Fixture, name: &str) -> Command {
+    let mut command = fixture.router();
+    command
+        .args(["run", "--no-wake", name])
+        .env("RUST_LOG", "")
+        .env("RUST_BACKTRACE", "full")
+        .env("NEXTEST_EXAMPLE", "a\nb")
+        .env("CHANGED", "old")
+        .env("UNSELECTED", "client")
+        .env_remove("NEXTEST_MISSING")
+        .env_remove("PARITY")
+        .env_remove("BLESS");
+    command
+}
+
+fn route_records(output: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn named_routes_prepare_forward_and_pull_after_failure() {
+    let fixture = route_fixture();
+    for (mode, arguments, changed, inherited) in [
+        ("auto", &[][..], "", "worker"),
+        ("1", &["--", "one", "two"], "one\ntwo", ""),
+    ] {
+        let mut command = route_command(&fixture, "check");
+        if inherited.is_empty() {
+            command.env("NEXTEST_MISSING", "");
+        }
+        let output = command
+            .current_dir(fixture.0.join("local/checkout/subdir"))
+            .env("RROUTE", mode)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_status(&output, 4);
+        let records = route_records(&output);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["side"], "remote");
+        assert_eq!(records[0]["argv"][0], "remote");
+        assert_eq!(records[0]["cwd"], "checkout");
+        assert_eq!(
+            records[0]["env"],
+            serde_json::json!({
+                "CHANGED": changed, "RUST_LOG": "", "RUST_BACKTRACE": "full",
+                "NEXTEST_EXAMPLE": "a\nb", "NEXTEST_MISSING": inherited, "PARITY": "1",
+                "UNSELECTED": null,
+            })
+        );
+    }
+    assert_eq!(
+        fs::read(fixture.0.join("local/checkout/target/fixture-logs/failure")).unwrap(),
+        b"remote\n"
+    );
+    assert!(
+        !fixture
+            .0
+            .join("local/checkout/target/fixture-logs/.GIT")
+            .exists()
+    );
+    assert!(!fixture.0.join("client").exists());
+}
+
+#[test]
+fn invalid_route_modes_and_pull_paths_fail_before_prepare_or_ssh() {
+    let fixture = route_fixture();
+    for (key, value) in [
+        ("RROUTE", "typo"),
+        ("RROUTE_SIDE", "typo"),
+        ("RROUTE_SIDE", "local"),
+    ] {
+        let output = route_command(&fixture, "check")
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert_status(&output, 125);
+    }
+    for path in [".GIT", "nested/.GIT/", ".RROUTE-OWNER", "-logs"] {
+        let output = fixture
+            .command()
+            .args(["--pull", path, "--", "true"])
+            .output()
+            .unwrap();
+        assert_status(&output, 125);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid pull path"));
+    }
+    assert!(
+        !fixture
+            .0
+            .join("local/checkout/target/prepare-count")
+            .exists()
+    );
+    assert_eq!(fixture.ssh_calls(), 0);
+}
+
+#[test]
+fn named_route_local_constraints_are_decided_before_ssh() {
+    let fixture = route_fixture();
+    let subdir = fixture.0.join("local/checkout/subdir");
+    for (mode, expected) in [("0", 7), ("auto", 7), ("1", 125)] {
+        let output = route_command(&fixture, "check")
+            .current_dir(&subdir)
+            .env("RROUTE", mode)
+            .env("BLESS", "")
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        if expected == 7 {
+            let records = route_records(&output);
+            assert_eq!(records[0]["cwd"], "checkout");
+            assert_eq!(records[0]["argv"][0], "local");
+            assert_eq!(records[0]["env"]["CHANGED"], "");
+            assert_eq!(records[0]["env"]["PARITY"], serde_json::Value::Null);
+        }
+        if mode != "0" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture blessing"));
+        }
+    }
+    for (mode, expected) in [("auto", 7), ("1", 125)] {
+        let output = route_command(&fixture, "nextest")
+            .current_dir(&subdir)
+            .env("RROUTE", mode)
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        if expected == 7 {
+            assert_eq!(route_records(&output)[0]["cwd"], "subdir");
+        }
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires the checkout root"));
+    }
+    assert_eq!(fixture.ssh_calls(), 0);
+}
+
+#[test]
+fn named_route_retries_only_configured_normal_exits_in_automatic_mode() {
+    for (mode, ssh, args, expected, sides) in [
+        ("auto", "", &["one", "two"][..], 7, &["remote", "local"][..]),
+        ("1", "", &[], 4, &["remote"]),
+        ("0", "", &[], 7, &["local"]),
+        ("auto", "offline", &[], 7, &["local"]),
+        ("auto", "disconnect", &[], 125, &["remote"]),
+        ("auto", "", &["signal"], 132, &["remote"]),
+    ] {
+        let fixture = route_fixture();
+        let output = route_command(&fixture, "nextest")
+            .env("RROUTE", mode)
+            .env("FAKE_SSH", ssh)
+            .arg("--")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_status(&output, expected);
+        let records = route_records(&output);
+        assert_eq!(records.len(), sides.len());
+        for (record, &side) in records.iter().zip(sides) {
+            assert_eq!(record["side"], side);
+            assert_eq!(record["env"]["CHANGED"], args.join("\n"));
+            if side == "local" {
+                assert_eq!(record["env"]["NEXTEST_MISSING"], serde_json::Value::Null);
+            }
+        }
+        assert_eq!(
+            fs::read(fixture.0.join("local/checkout/target/prepare-count")).unwrap(),
+            b"prepare\n"
+        );
+    }
+}
+
 #[test]
 fn status_and_no_wake_leave_wake_cache_alone() {
     let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("local/checkout/rroute.toml"),
+        "[routes.check]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
     assert_status(
         &fixture
             .router()
@@ -132,6 +329,8 @@ fn status_and_no_wake_leave_wake_cache_alone() {
         (&["machine", "status"][..], "", 0),
         (&["machine", "status"][..], "asleep", 125),
         (&["exec", "--no-wake", "--", "true"][..], "asleep", 125),
+        (&["run", "--no-wake", "check"][..], "", 0),
+        (&["run", "--no-wake", "check"][..], "asleep", 125),
     ] {
         assert_status(
             &fixture
@@ -624,7 +823,8 @@ fn sync_updates_the_working_tree_and_pulls_failed_check_logs() {
             .args([
                 "--exclude",
                 "/history",
-                "--pull-check-logs",
+                "--pull",
+                "target/check-logs/",
                 "--",
                 "sh",
                 "-c",

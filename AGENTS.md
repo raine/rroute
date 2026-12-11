@@ -57,6 +57,65 @@ The installed binaries serve the session while Cargo compiles the working
 checkout, including local edits. Build artifacts stay on the machine that ran
 Cargo. Repeat the direct bootstrap to update the installed binaries.
 
+# Named routes
+
+Put `rroute.toml` in the Git checkout root. Run `rroute run check` or
+`rroute run nextest -- -p my-package` from that checkout. Arguments after
+`--` are appended to the selected command and to its prepare hook.
+
+```toml
+[routes.check]
+argv = ["checkle", "run", "check"]
+remote_argv = ["checkle", "run", "remote-check"]
+cwd = "root"
+prepare = ["python3", "scripts/prepare-check.py"]
+remote_env = { REQUIRE_PARITY = "1" }
+pull = ["target/check-logs/"]
+excludes = ["history"]
+
+[routes.nextest]
+argv = ["cargo", "nextest", "run"]
+cwd = "root-only"
+forward_env = ["RUST_LOG", "RUST_BACKTRACE"]
+forward_env_prefixes = ["NEXTEST_"]
+retry_exit_codes = [4]
+```
+
+`argv` is required. `remote_argv` defaults to `argv`. The default
+`cwd = "caller"` preserves the working directory on either side. `"root"` runs
+from the checkout root. `"root-only"` keeps the caller's directory and
+requires the root for remote execution.
+
+The optional `prepare` command runs once on the client from the checkout
+root, including in forced-local mode. Its standard output must be a JSON
+object. Use standard error for diagnostics. Either field can be omitted.
+
+```json
+{"local_only":"fixture blessing writes into this checkout","env":{"CHANGED_PACKAGES":"one\ntwo","EXPLICIT_EMPTY":""}}
+```
+
+A local-only reason sends automatic mode to local execution and causes
+`RROUTE=1` to fail before SSH. Prepare values override the command's
+environment on both sides. Remote commands get selected client variables,
+overlaid by `remote_env` and then by prepare values. An unset forwarded
+variable leaves the worker's environment entry alone. An empty value
+overwrites it. `RROUTE_*`, `PATH`, and `MBX_CACHE_DIR` belong to the
+router or worker. Use `RROUTE_SIDE` in recipes to select side-specific
+steps. Invoke nested scripts directly or through `rroute exec`.
+
+`retry_exit_codes` applies to a confirmed remote exit in automatic mode.
+The local retry reuses the prepare result. Pulls run after remote
+completion, including failures, while the mirror is still leased. Each
+pull names a checkout-relative directory using ASCII letters, digits, dots,
+underscores, or hyphens in its components. Components cannot start with a
+hyphen. A final slash is optional.
+`rroute exec --pull target/check-logs/ -- COMMAND` uses the same pull
+behavior.
+
+For a reachability gate, use `rroute machine status`. After selecting the
+worker, run `RROUTE=1 rroute run --no-wake check` to require remote
+execution without attempting to wake the machine.
+
 # Machine setup
 
 Install mbx and its Cargo shim on the worker. From the client, configure an
