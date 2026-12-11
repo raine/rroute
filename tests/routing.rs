@@ -36,6 +36,12 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.router();
+        command.args(["exec", "--no-wake"]);
+        command
+    }
+
+    fn router(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rroute"));
         command
             .current_dir(self.0.join("local/checkout"))
@@ -51,6 +57,7 @@ impl Fixture {
             .env("RROUTE_HOST", "fixture")
             .env("RROUTE_ROOT", self.0.join("remote"))
             .env("RROUTE_STATE", self.0.join("state"))
+            .env("RROUTE_CLIENT_STATE", self.0.join("client"))
             .env("RROUTE_SLOTS", "2")
             .env_remove("RROUTE_CHECKOUT_WAIT")
             .env_remove("RROUTE_SLOT_WAIT")
@@ -58,8 +65,11 @@ impl Fixture {
             .env_remove("RROUTE_WORKER")
             .env_remove("RROUTE")
             .env_remove("RROUTE_SIDE")
+            .env_remove("RROUTE_WAKE_HOURS")
+            .env_remove("RROUTE_WAKE_WAIT")
+            .env_remove("RROUTE_WAKE_RELAY")
             .env_remove("FAKE_SSH")
-            .arg("exec");
+            .env_remove("WAKE_TARGET");
         command
     }
 
@@ -86,6 +96,267 @@ fn assert_status(output: &Output, code: i32) {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn status_and_no_wake_leave_wake_cache_alone() {
+    let fixture = Fixture::new();
+    assert_status(
+        &fixture
+            .router()
+            .args(["machine", "status"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(!fixture.0.join("state").exists());
+    assert!(!fixture.0.join("client").exists());
+    let target = "aa:bb:cc:dd:ee:ff 127.0.0.1 1";
+    assert_status(
+        &fixture
+            .router()
+            .env("WAKE_TARGET", target)
+            .args(["machine", "wake"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let state = fixture.0.join("client");
+    let record = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_none())
+        .unwrap();
+    let original = fs::read(&record).unwrap();
+    for (args, mode, code) in [
+        (&["machine", "status"][..], "", 0),
+        (&["machine", "status"][..], "asleep", 125),
+        (&["exec", "--no-wake", "--", "true"][..], "asleep", 125),
+    ] {
+        assert_status(
+            &fixture
+                .router()
+                .args(args)
+                .env("FAKE_SSH", mode)
+                .env("RROUTE", "1")
+                .env("RROUTE_WAKE_RELAY", "relay")
+                .output()
+                .unwrap(),
+            code,
+        );
+        assert_eq!(fs::read(&record).unwrap(), original);
+    }
+    assert!(!fixture.0.join("relay.log").exists());
+    assert_status(
+        &fixture.router().args(["machine", "wake"]).output().unwrap(),
+        0,
+    );
+    assert!(
+        !record.exists(),
+        "disabled timer must clear a cached wake target"
+    );
+}
+
+#[test]
+fn concurrent_wake_uses_the_relay_once() {
+    let fixture = Fixture::new();
+    let target = "aa:bb:cc:dd:ee:ff 127.0.0.1 1";
+    assert_status(
+        &fixture
+            .router()
+            .env("WAKE_TARGET", target)
+            .args(["machine", "wake"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let launch = |args: &[&str]| {
+        fixture
+            .router()
+            .env("FAKE_SSH", "asleep")
+            .env("RROUTE_WAKE_RELAY", "relay")
+            .env("RROUTE_WAKE_WAIT", "1")
+            .env("RROUTE", "1")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let args = ["exec", "--", "sh", "-c", "test \"$RROUTE_SIDE\" = remote"];
+    let (a, b) = (launch(&args), launch(&args));
+    assert_status(&a.wait_with_output().unwrap(), 0);
+    assert_status(&b.wait_with_output().unwrap(), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("relay.log")).unwrap(),
+        "aa:bb:cc:dd:ee:ff\n"
+    );
+}
+
+#[test]
+fn direct_wake_is_attempted_once_and_auth_errors_preserve_the_attempt() {
+    let fixture = Fixture::new();
+    assert_status(
+        &fixture
+            .router()
+            .env("WAKE_TARGET", "aa:bb:cc:dd:ee:ff 127.0.0.1 1")
+            .args(["machine", "wake"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let wake = |mode: &str| {
+        fixture
+            .router()
+            .env("FAKE_SSH", mode)
+            .env("RROUTE_WAKE_WAIT", "0")
+            .args(["machine", "wake"])
+            .output()
+            .unwrap()
+    };
+    let auth = wake("unauthorized");
+    assert_status(&auth, 125);
+    assert!(String::from_utf8_lossy(&auth.stderr).contains("Permission denied"));
+    let first = wake("offline");
+    assert_status(&first, 125);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("sent wake-up"));
+    let next = wake("offline");
+    assert_status(&next, 125);
+    assert!(String::from_utf8_lossy(&next.stderr).contains("is unreachable"));
+}
+
+#[test]
+fn ordinary_routing_succeeds_when_the_wake_cache_is_unavailable() {
+    let fixture = Fixture::new();
+    let client = fixture.0.join("client");
+    fs::write(&client, "regular file").unwrap();
+    let output = fixture
+        .router()
+        .env("RROUTE", "1")
+        .args(["exec", "--", "sh", "-c", "test \"$RROUTE_SIDE\" = remote"])
+        .output()
+        .unwrap();
+    assert_status(&output, 0);
+    assert_eq!(fixture.ssh_calls(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_is_idempotent_and_sets_worker_path_cache_and_slots() {
+    let fixture = Fixture::new();
+    let shim = fixture.0.join("shim");
+    let tools = fixture.0.join("tools");
+    for directory in [&shim, &tools] {
+        fs::create_dir(directory).unwrap();
+    }
+    for tool in [
+        shim.join("cargo"),
+        tools.join("mbx"),
+        tools.join("repo-tool"),
+    ] {
+        fs::write(&tool, format!("#!/bin/sh\necho {}\n", tool.display())).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let root = fixture.0.join("remote");
+    let cache = fixture.0.join("cache");
+    let setup = || {
+        fixture
+            .router()
+            .env_remove("RROUTE_SLOTS")
+            .args(["machine", "setup"])
+            .arg(&root)
+            .arg("1")
+            .args([&cache, &shim, &tools])
+            .output()
+            .unwrap()
+    };
+    let nested_cache = root.join("cache");
+    let rejected = fixture
+        .router()
+        .env_remove("RROUTE_SLOTS")
+        .args(["machine", "setup"])
+        .arg(&root)
+        .arg("1")
+        .args([&nested_cache, &shim, &tools])
+        .output()
+        .unwrap();
+    assert_status(&rejected, 125);
+    assert!(!nested_cache.exists());
+    let conflict = fixture
+        .router()
+        .args(["machine", "setup"])
+        .arg(&root)
+        .arg("1")
+        .args([&cache, &shim, &tools])
+        .output()
+        .unwrap();
+    assert_status(&conflict, 125);
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicts with"));
+    assert_status(&setup(), 0);
+    let record = fixture.0.join("state/machine-v1");
+    let modified = fs::metadata(&record).unwrap().modified().unwrap();
+    assert_status(&setup(), 0);
+    assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), modified);
+    let worker = || {
+        let mut command = fixture.command();
+        command
+            .env_remove("RROUTE_ROOT")
+            .env_remove("RROUTE_SLOTS")
+            .env("RROUTE", "1");
+        command
+    };
+    let output = worker()
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "cargo; repo-tool; echo \"$MBX_CACHE_DIR\"",
+        ])
+        .output()
+        .unwrap();
+    assert_status(&output, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "{}\n{}\n{}\n",
+            shim.join("cargo").display(),
+            tools.join("repo-tool").display(),
+            cache.display()
+        )
+    );
+    let slot = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.0.join("state/slot-0"))
+        .unwrap();
+    slot.lock().unwrap();
+    let output = worker()
+        .env("RROUTE_SLOT_WAIT", "0")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_status(&output, 125);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no free command slot"));
+    let contact = fixture.0.join("state/contact");
+    let modified = fs::metadata(&contact).unwrap().modified().unwrap();
+    assert_status(
+        &fixture
+            .router()
+            .args(["machine", "status"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(fs::metadata(contact).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn linux_idle_policy_fixtures() {
+    let output = Command::new("python3")
+        .args(["-B", "tests/fixtures/idle.py"])
+        .output()
+        .unwrap();
+    assert_status(&output, 0);
 }
 
 #[test]

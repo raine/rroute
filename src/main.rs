@@ -1,3 +1,4 @@
+mod machine;
 mod mirror;
 mod protocol;
 mod remote;
@@ -13,7 +14,7 @@ const ROUTER_ERROR: u8 = 125;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if args == ["--help"] || args == ["exec", "--help"] {
+    if args == ["--help"] || args == ["exec", "--help"] || args == ["machine", "--help"] {
         println!(
             "{}\n\n\
             RROUTE=auto (default) falls back locally before dispatch.\n\
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
             Checkout sync requires Git and rsync 3 on both hosts.\n\
             --exclude PATH leaves a checkout-relative path out of sync.\n\
             --pull-check-logs copies target/check-logs/ after remote completion.\n\
+            --no-wake attempts remote work without running the wake policy.\n\
             --replay-local allows automatic local replay if remote completion is lost.\n\n\
             Remote commands receive EOF on stdin. A remote signal exits with\n\
             128 plus its signal number. Commands see RROUTE_SIDE=local\n\
@@ -47,6 +49,10 @@ fn main() -> ExitCode {
         worker::transfer(rest)
             .map(|()| 0)
             .map_err(|error| error.to_string())
+    } else if let [subcommand, rest @ ..] = args.as_slice()
+        && (subcommand == "machine" || subcommand == "_machine")
+    {
+        machine::dispatch(subcommand, rest).map(|()| 0)
     } else {
         route(&args)
     };
@@ -70,6 +76,7 @@ fn route(args: &[OsString]) -> Result<u8, String> {
     let mut local_only = false;
     let mut replay = false;
     let mut pull = false;
+    let mut no_wake = false;
     let mut excludes = Vec::new();
     let argv = loop {
         options = match options {
@@ -84,6 +91,10 @@ fn route(args: &[OsString]) -> Result<u8, String> {
             }
             [flag, rest @ ..] if flag == "--pull-check-logs" => {
                 pull = true;
+                rest
+            }
+            [flag, rest @ ..] if flag == "--no-wake" => {
+                no_wake = true;
                 rest
             }
             [flag, path, rest @ ..] if flag == "--exclude" && valid_exclude(path) => {
@@ -129,7 +140,7 @@ fn route(args: &[OsString]) -> Result<u8, String> {
         }
         return direct(argv, "local");
     };
-    match run_remote(&host, argv, &excludes, pull) {
+    match run_remote(&host, argv, &excludes, pull, no_wake) {
         Err(error)
             if !forced_remote
                 && (matches!(error, remote::Failure::Prelaunch(_))
@@ -147,6 +158,7 @@ fn run_remote(
     argv: &[OsString],
     excludes: &[OsString],
     pull: bool,
+    no_wake: bool,
 ) -> Result<u8, remote::Failure> {
     use remote::Failure::Prelaunch;
     let host = ssh_host(host).ok_or_else(|| Prelaunch("invalid SSH destination".into()))?;
@@ -155,9 +167,16 @@ fn run_remote(
     command.extend_from_slice(argv);
     let request = protocol::encode_args(&command).map_err(|error| Prelaunch(error.to_string()))?;
     let acquire = checkout
-        .acquire_request()
+        .acquire_request(!no_wake)
         .map_err(|error| Prelaunch(error.to_string()))?;
-    let mut session = remote::Session::acquire(&host, acquire).map_err(Prelaunch)?;
+    let mut session = match remote::Session::acquire(&host, &acquire) {
+        Err(error) if !no_wake && error.unreachable => {
+            machine::reach(&host).map_err(Prelaunch)?;
+            remote::Session::acquire(&host, &acquire)
+        }
+        result => result,
+    }
+    .map_err(|error| Prelaunch(error.message))?;
     let result = match session.inventory(&checkout.inventory()).and_then(|()| {
         checkout
             .upload(&host, &session.token, excludes)
@@ -212,7 +231,7 @@ fn valid_exclude(path: &std::ffi::OsStr) -> bool {
 }
 
 fn usage() -> String {
-    "usage: rroute exec [--local-only] [--replay-local] [--exclude PATH] [--pull-check-logs] -- COMMAND [ARG]...".into()
+    "usage: rroute exec [--local-only] [--no-wake] [--replay-local] [--exclude PATH] [--pull-check-logs] -- COMMAND [ARG]...\n       rroute machine status|wake\n       rroute machine setup ROOT SLOTS CACHE SHIM-DIR [TOOLS-DIR]...".into()
 }
 
 fn setting(name: &str) -> Option<OsString> {

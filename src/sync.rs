@@ -35,8 +35,12 @@ impl Checkout {
         Ok(Self { root, cwd, repo })
     }
 
-    pub fn acquire_request(&self) -> io::Result<Vec<u8>> {
-        protocol::encode_args(&[self.root.as_os_str().into(), self.repo.as_os_str().into()])
+    pub fn acquire_request(&self, wake: bool) -> io::Result<Vec<u8>> {
+        let mut fields = vec![self.root.as_os_str().into(), self.repo.as_os_str().into()];
+        if wake {
+            fields.push("wake".into());
+        }
+        protocol::encode_args(&fields)
     }
 
     pub fn inventory(&self) -> Vec<u8> {

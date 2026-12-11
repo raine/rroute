@@ -1,8 +1,8 @@
-use crate::mirror::Store;
 use crate::protocol::{
-    self, ACQUIRE, COMPLETE, ERROR, HEARTBEAT, HELLO, INVENTORY, PRELAUNCH, READY, RELEASE, RUN,
-    STDERR, STDOUT,
+    self, ACQUIRE, COMPLETE, CONTACT, ERROR, HEARTBEAT, HELLO, INVENTORY, PRELAUNCH, READY,
+    RELEASE, RUN, STDERR, STDOUT,
 };
+use crate::{machine, mirror::Store};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -38,13 +38,21 @@ fn session(control: &Control) -> io::Result<()> {
         return Err(protocol::invalid("expected mirror acquisition"));
     }
     let fields = protocol::decode_args(&data)?;
-    let [path, repo] = fields.as_slice() else {
-        return Err(protocol::invalid("invalid mirror request"));
+    let (path, repo, wake) = match fields.as_slice() {
+        [path, repo] => (path, repo, false),
+        [path, repo, wake] if wake == "wake" => (path, repo, true),
+        _ => return Err(protocol::invalid("invalid mirror request")),
     };
     if !Path::new(repo).is_absolute() {
         return Err(protocol::invalid("invalid Git repository path"));
     }
-    let store = Store::open()?;
+    let _activity = machine::activity()?;
+    if wake {
+        let target = machine::worker_wake_info().unwrap_or_default();
+        protocol::send(io::stdout().lock(), CONTACT, target.as_bytes())?;
+    }
+    let config = machine::Config::load()?;
+    let store = Store::open(&config)?;
     let mirror = wait_for(
         control,
         setting_number(
@@ -75,7 +83,7 @@ fn session(control: &Control) -> io::Result<()> {
             candidates,
             &live,
             || control.connected() && Instant::now() < deadline,
-            |path| clean(control, path, deadline),
+            |path| clean(control, path, deadline, &config),
         ) {
             eprintln!("rroute: mirror cleanup failed: {error}");
         }
@@ -104,7 +112,12 @@ fn session(control: &Control) -> io::Result<()> {
         if !cwd.starts_with(&mirror.path) {
             return Err(protocol::invalid("command cwd is outside mirror"));
         }
-        let count = setting_number("RROUTE_SLOTS", 2, 1024)?;
+        let count = crate::setting("RROUTE_SLOTS")
+            .or(config.slots.clone())
+            .as_deref()
+            .map(machine::slot_count)
+            .transpose()?
+            .unwrap_or(2);
         let slot = wait_for(
             control,
             setting_number("RROUTE_SLOT_WAIT", protocol::SLOT_WAIT, protocol::MAX_WAIT)?,
@@ -113,7 +126,9 @@ fn session(control: &Control) -> io::Result<()> {
         )?;
         control.check()?;
         adopt_orphans()?;
-        let child = crate::command(argv, "remote")
+        let mut command = crate::command(argv, "remote");
+        config.apply(&mut command);
+        let child = command
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -144,7 +159,9 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
         return Err(protocol::invalid("invalid transfer request"));
     };
     let path = Path::new(path);
-    let transfer = Store::open()?.transfer(path, token)?;
+    let activity = machine::activity()?;
+    let config = machine::Config::load()?;
+    let transfer = Store::open(&config)?.transfer(path, token)?;
     let (sender, destination) = match mode.to_str() {
         Some("upload") => (false, "."),
         Some("pull") => (true, "target/check-logs/"),
@@ -167,6 +184,8 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
         None
     };
     let mut command = Command::new("rsync");
+    config.apply(&mut command);
+    activity.inherit(&mut command);
     if logs.is_some() {
         command.args(&rsync[..rsync.len() - 1]).arg("./");
     } else {
@@ -190,9 +209,11 @@ pub fn transfer(args: &[OsString]) -> io::Result<()> {
     Err(command.exec())
 }
 
-fn clean(control: &Control, path: &Path, deadline: Instant) -> bool {
+fn clean(control: &Control, path: &Path, deadline: Instant, config: &machine::Config) -> bool {
     let mbx = crate::setting("RROUTE_MBX").unwrap_or_else(|| "mbx".into());
-    Command::new(mbx)
+    let mut command = Command::new(mbx);
+    config.apply(&mut command);
+    command
         .arg("clean")
         .arg(path)
         .current_dir(path)
@@ -223,7 +244,7 @@ fn setting_number(name: &str, default: u64, max: u64) -> io::Result<u64> {
         value
             .to_str()
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|&value| value <= max && (value > 0 || name != "RROUTE_SLOTS"))
+            .filter(|&value| value <= max)
             .ok_or_else(|| protocol::invalid(&format!("invalid {name}")))
     })
 }

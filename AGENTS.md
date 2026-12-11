@@ -57,6 +57,54 @@ The installed binaries serve the session while Cargo compiles the working
 checkout, including local edits. Build artifacts stay on the machine that ran
 Cargo. Repeat the direct bootstrap to update the installed binaries.
 
+# Machine setup
+
+Install mbx and its Cargo shim on the worker. From the client, configure an
+existing writable mirror root, the number of concurrent jobs, one mbx cache
+for all mirrors, and the worker's absolute shim and optional tool directories.
+Choose a root whose canonical path also contains the client checkouts.
+
+```sh
+export RROUTE_HOST=linux-builder
+rroute machine setup /srv/mirrors 2 /var/cache/worker-mbx \
+  /home/builder/.local/share/mbx/bin /home/builder/.local/bin
+rroute machine status
+```
+
+Setup uses the same batch-mode SSH discovery as execution. An absolute
+`RROUTE_WORKER` on the client can select an installed worker outside the SSH
+command PATH. Setup records configuration in the worker's `RROUTE_STATE`.
+The worker's `RROUTE_ROOT` and `RROUTE_SLOTS` environment settings override the
+stored values. Use the same values for all invocations on the machine.
+Routed commands search the shim directory first, then the supplied tool
+directories. Repositories provision their own pinned toolchains and tools.
+
+On Linux with systemd and Python 3.9 or newer, an administrator can opt in to
+idle suspend. From a trusted copy on the worker, install the versioned
+helper before using it. Replace the worker account and canonical state path
+with the values used by noninteractive SSH.
+
+```sh
+sudo install -D -o root -g root -m 755 scripts/rroute-idle /usr/local/lib/rroute/idle-v1
+sudo /usr/bin/python3 -I /usr/local/lib/rroute/idle-v1 install \
+  builder /home/builder/.cache/rroute 15
+```
+
+Use idle minutes `0` to disable the timer. The service checks Wake-on-LAN
+arming on the default IPv4 interface. Inspect decisions with
+`journalctl -u rroute-idle.service`.
+
+The client uses directed broadcast and can also send the MAC address to a
+batch-mode SSH relay selected by `RROUTE_WAKE_RELAY`. `rroute machine wake`
+uses the same policy as ordinary routed execution. It can send one wake-up
+after a successful contact, from one minute before the reported idle interval
+up to `RROUTE_WAKE_HOURS` hours later (default 12). It waits up to
+`RROUTE_WAKE_WAIT` seconds for the worker after delivery (default 30).
+All clients on the account use the same `RROUTE_CLIENT_STATE` (default
+`~/.cache/rroute-client`) and SSH destination to coordinate waking.
+`rroute machine status` checks reachability without recording contact.
+`rroute exec --no-wake -- COMMAND` attempts execution without waking the host.
+
 # Validation
 
 - Use `just check-fast-readonly` for a formatting check without building the

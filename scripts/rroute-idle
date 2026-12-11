@@ -1,0 +1,268 @@
+#!/usr/bin/python3 -I
+"""Root-owned Linux idle timer, version 1."""
+
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+VERSION = 1
+INSTALLED = Path(f"/usr/local/lib/rroute/idle-v{VERSION}")
+CONFIG = Path("/etc/rroute")
+RUNTIME = Path("/run/rroute-idle")
+UNITS = Path("/etc/systemd/system")
+NAME = "rroute-idle"
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+SERVICE = f"""[Unit]
+Description=Suspend the machine when rroute and local users are idle
+
+[Service]
+Type=oneshot
+RuntimeDirectory={NAME}
+RuntimeDirectoryPreserve=yes
+Environment=PATH={SYSTEM_PATH}
+ExecStart=/usr/bin/python3 -I {INSTALLED} check
+"""
+TIMER = """[Unit]
+Description=Check rroute machine idleness each minute
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def command(tool, *args, **kwargs):
+    executable = next(
+        (Path(directory) / tool for directory in SYSTEM_PATH.split(":")
+         if (Path(directory) / tool).is_file()),
+        None,
+    )
+    if executable is None:
+        raise FileNotFoundError(tool)
+    return subprocess.run(
+        [executable, *args], env={"PATH": SYSTEM_PATH, "LANG": "C"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, **kwargs,
+    )
+
+
+def output(tool, *args, **kwargs):
+    return command(tool, *args, check=True, **kwargs).stdout
+
+
+def replace(path, text):
+    if path.exists() and path.read_text() == text:
+        return False
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            file.write(text)
+            file.flush()
+            temp.chmod(0o644)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return True
+
+
+def install(user, state, minutes):
+    if sys.version_info < (3, 9):
+        raise ValueError("the idle service requires Python 3.9 or newer")
+    account = pwd.getpwnam(user)
+    state = Path(state)
+    if account.pw_uid == 0 or not state.is_absolute() or state != state.resolve() or "\n" in str(state):
+        raise ValueError("specify an unprivileged worker and a canonical state directory")
+    if not 0 <= minutes <= 1440:
+        raise ValueError("idle minutes must be between 0 and 1440")
+    timer = UNITS / f"{NAME}.timer"
+    if minutes == 0:
+        if timer.exists():
+            output("systemctl", "disable", "--now", timer.name)
+            output("systemctl", "stop", f"{NAME}.service")
+        (RUNTIME / "wake-v1").unlink(missing_ok=True)
+        (RUNTIME / "mark").unlink(missing_ok=True)
+        return
+    CONFIG.mkdir(mode=0o755, exist_ok=True)
+    lock = CONFIG / "idle.lock"
+    lock.touch(mode=0o400, exist_ok=True)
+    lock.chmod(0o400)
+    # Keep the inode stable in a root-owned directory and restrict it to the worker.
+    os.chown(lock, account.pw_uid, 0)
+    policy = CONFIG / "idle-v1"
+    changed = [
+        replace(policy, f"{account.pw_uid}\n{minutes}\n{state}\n"),
+        replace(UNITS / f"{NAME}.service", SERVICE),
+        replace(timer, TIMER),
+    ]
+    if any(changed[1:]):
+        output("systemctl", "daemon-reload")
+    if any(changed):
+        (RUNTIME / "wake-v1").unlink(missing_ok=True)
+        (RUNTIME / "mark").unlink(missing_ok=True)
+    output("systemctl", "enable", "--now", timer.name)
+
+
+def worker_contact(state):
+    # This operation runs with the worker's privileges and a bounded read.
+    fd = os.open(state / "contact", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("contact must be a regular file")
+        value = file.read(81)
+        if len(value) > 80:
+            raise ValueError("contact record is too large")
+    sys.stdout.write(value.decode("ascii"))
+
+
+def recent_contact(uid, state, now):
+    account = pwd.getpwuid(uid)
+    result = command("python3", "-I", str(INSTALLED), "contact", str(state),
+                     user=uid, group=account.pw_gid, extra_groups=[])
+    if result.returncode == 3:
+        return 0
+    if result.returncode != 0:
+        print("rroute-idle: cannot read worker contact; staying up", file=sys.stderr)
+        return now
+    try:
+        boot, seconds = result.stdout.split()
+        value = int(seconds)
+    except ValueError:
+        return now
+    return value if boot == BOOT.read_text().strip() and 0 <= value <= now else 0
+
+
+def inhibited():
+    data = json.loads(output(
+        "busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager", "ListInhibitors", "--json=short",
+    ))
+    return any(mode in {"block", "block-weak"} and {"sleep", "idle"}.intersection(what.split(":"))
+               for what, _, _, mode, _, _ in data["data"][0])
+
+
+def last_input(now):
+    latest = 0
+    for session in json.loads(output("loginctl", "list-sessions", "--json=short")):
+        if not (session.get("seat") or session.get("tty")):
+            continue
+        values = dict(line.split("=", 1) for line in output(
+            "loginctl", "show-session", "--property=Class", "--property=IdleHint",
+            "--property=IdleSinceHintMonotonic", "--",
+            str(session["session"]),
+        ).splitlines())
+        if values["Class"] != "user":
+            continue
+        if values["IdleHint"] != "yes":
+            return now
+        latest = max(latest, int(values["IdleSinceHintMonotonic"]) // 1_000_000)
+    return latest
+
+
+def wake_target():
+    routes = json.loads(output("ip", "-j", "-4", "route", "show", "default"))
+    if not routes or "dev" not in routes[0]:
+        return None
+    interface = routes[0]["dev"]
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]*", interface):
+        return None
+    settings = command("ethtool", interface)
+    if settings.returncode != 0 or not re.search(
+        r"^\s*Wake-on:\s*\S*g\S*\s*$", settings.stdout, re.MULTILINE,
+    ):
+        return None
+    addresses = json.loads(output("ip", "-j", "-4", "addr", "show", "dev", interface))
+    mac = (Path("/sys/class/net") / interface / "address").read_text().strip()
+    if not re.fullmatch(r"(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}", mac):
+        return None
+    for link in addresses:
+        for address in link["addr_info"]:
+            if address.get("broadcast"):
+                return f"{mac} {ipaddress.IPv4Address(address['broadcast'])}"
+    return None
+
+
+def check(uid, minutes, state):
+    now = int(time.monotonic())
+    mark = RUNTIME / "mark"
+    wake = RUNTIME / "wake-v1"
+    try:
+        target = wake_target()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        wake.unlink(missing_ok=True)
+        replace(mark, f"{now}\n")
+        raise
+    if target is None:
+        wake.unlink(missing_ok=True)
+        replace(mark, f"{now}\n")
+        return
+    replace(wake, f"{state}\n{target} {minutes}\n")
+    with (CONFIG / "idle.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            replace(mark, f"{now}\n")
+            return
+        if not mark.exists() or inhibited():
+            replace(mark, f"{now}\n")
+            return
+        since = max(int(mark.read_text()), recent_contact(uid, state, now), last_input(now))
+        if now - since < minutes * 60:
+            return
+        if (wake_target() != target or inhibited()
+                or now - last_input(int(time.monotonic())) < minutes * 60):
+            return
+        print(f"rroute-idle: idle for {(now - since) // 60} minutes; suspending", flush=True)
+        replace(mark, f"{now}\n")
+        try:
+            output("systemctl", "--check-inhibitors=yes", "suspend")
+            # logind accepts suspend asynchronously. Keep the worker gate
+            # closed through preparation until logind reports the resume.
+            while output(
+                "busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "PreparingForSleep",
+            ).strip() == "b true":
+                time.sleep(0.1)
+        finally:
+            replace(mark, f"{int(time.monotonic())}\n")
+
+
+def main(args):
+    if len(args) == 2 and args[0] == "contact":
+        try:
+            worker_contact(Path(args[1]))
+        except FileNotFoundError:
+            return 3
+        return 0
+    if os.geteuid() != 0 or Path(__file__).resolve() != INSTALLED:
+        raise ValueError(f"run the root-installed {INSTALLED}")
+    if len(args) == 4 and args[0] == "install":
+        _, user, state, minutes = args
+        install(user, state, int(minutes))
+    elif args == ["check"]:
+        uid, minutes, state = (CONFIG / "idle-v1").read_text().splitlines()
+        check(int(uid), int(minutes), Path(state))
+    else:
+        raise ValueError("usage: idle-v1 install WORKER_USER STATE_DIR MINUTES")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"rroute-idle: {error}", file=sys.stderr)
+        sys.exit(1)

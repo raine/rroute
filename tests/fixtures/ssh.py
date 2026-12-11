@@ -11,6 +11,13 @@ import time
 
 root = Path(os.environ["FIXTURE_ROOT"])
 mode = os.environ.get("FAKE_SSH", "")
+host = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else None
+if host == "relay":
+    with (root / "relay.log").open("a") as log:
+        log.write(sys.argv[-1] + "\n")
+    if mode == "asleep":
+        (root / "awake").touch()
+    sys.exit(0)
 start = next(i for i, arg in enumerate(sys.argv) if arg.startswith("exec "))
 command = shlex.split(sys.argv[start])[1:] + sys.argv[start + 1 :]
 incoming = sys.stdin.buffer
@@ -32,13 +39,23 @@ if command[1] == "_transfer":
 
 with (root / "ssh.log").open("a") as log:
     log.write("ssh\n")
-if mode == "offline":
+if mode in {"offline", "asleep"} and not (root / "awake").exists():
+    print("ssh: connect to host fixture port 22: Operation timed out", file=sys.stderr)
+    sys.exit(255)
+if mode == "unauthorized":
+    print("fixture: Permission denied (publickey).", file=sys.stderr)
     sys.exit(255)
 if mode == "incompatible":
     outgoing.write(b"RROUTE\x00\x01")
     sys.exit(0)
 if mode == "nonblocking":
     os.set_blocking(2, False)
+
+if command[1] == "_machine":
+    if command[2] == "probe" and (target := os.environ.get("WAKE_TARGET")):
+        print("rroute-machine-v1\n" + target)
+        sys.exit(0)
+    os.execvp(command[0], command)
 
 worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
@@ -58,8 +75,8 @@ def control():
     try:
         for tag, body in frames(incoming):
             if tag == 1:
-                path, repo = body.split(b"\0")[:-1]
-                body = os.fsencode(mirror(path)) + b"\0" + repo + b"\0"
+                path, *fields = body.split(b"\0")
+                body = b"\0".join([os.fsencode(mirror(path)), *fields])
             if tag == 11 and body:
                 parts = [
                     os.fsencode(mirror(path))

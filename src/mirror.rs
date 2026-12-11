@@ -1,9 +1,9 @@
-use crate::{protocol, setting};
+use crate::{machine, protocol, setting};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const OWNER: &str = ".rroute-owner";
@@ -26,8 +26,9 @@ pub struct Candidate {
 }
 
 impl Store {
-    pub fn open() -> io::Result<Self> {
+    pub fn open(config: &machine::Config) -> io::Result<Self> {
         let root = setting("RROUTE_ROOT")
+            .or_else(|| config.root.clone())
             .map(PathBuf::from)
             .ok_or_else(|| protocol::invalid("worker requires RROUTE_ROOT"))?;
         if root == Path::new("/")
@@ -39,21 +40,7 @@ impl Store {
                 "RROUTE_ROOT must be a canonical directory below /",
             ));
         }
-        let state = match setting("RROUTE_STATE") {
-            Some(path) => PathBuf::from(path),
-            None => {
-                PathBuf::from(setting("HOME").ok_or_else(|| protocol::invalid("missing HOME"))?)
-                    .join(".cache/rroute")
-            }
-        };
-        if !state.is_absolute() {
-            return Err(protocol::invalid("RROUTE_STATE must be absolute"));
-        }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&state)?;
-        let state = state.canonicalize()?;
+        let state = machine::state_path()?.canonicalize()?;
         // A state directory inside the checkout hierarchy could be removed by sync.
         if state.starts_with(&root) {
             return Err(protocol::invalid(
